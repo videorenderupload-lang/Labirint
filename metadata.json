@@ -1,0 +1,6 @@
+{
+  "name": "3D Лабиринт",
+  "description": "Автономный генератор и верификатор 3D-лабиринтов с залами, дверями, ключами и режимами 2D и 3D от первого лица.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

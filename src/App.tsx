@@ -1,0 +1,787 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  ChevronDown,
+  ChevronUp,
+  Eye,
+  EyeOff,
+  KeyRound,
+  RefreshCw,
+  RotateCcw,
+  Volume2,
+  VolumeX,
+} from 'lucide-react';
+import { Maze2DCanvas } from './components/Maze2DCanvas';
+import { InteractionPrompt, Maze3DViewport } from './components/Maze3DViewport';
+import { mazeAudio } from './maze/audio';
+import { generateMaze, getInitialYaw } from './maze/generator';
+import {
+  DoorRuntimeState,
+  MazeConfig,
+  MazeData,
+  MazeTheme,
+  PlayerState,
+  coordToWorldCenter,
+  getLockSpec,
+  validateMazeConfig,
+} from './maze/types';
+
+type ViewMode = '3d' | '2d';
+
+const DEFAULT_CONFIG: MazeConfig = { M: 8, N: 8, K: 1, M0: 1, N0: 1, K0: 1, keyPercent: 30 };
+
+function makeInitialPlayer(maze: MazeData): PlayerState {
+  const c = coordToWorldCenter(maze.entrance.x, maze.entrance.y, maze.entrance.z);
+  return {
+    worldX: c.wx,
+    worldY: c.wy,
+    worldZ: c.wz,
+    yaw: getInitialYaw(maze),
+    pitch: -0.02,
+    cellX: maze.entrance.x,
+    cellY: maze.entrance.y,
+    cellZ: maze.entrance.z,
+  };
+}
+
+function makeInitialDoorStates(maze: MazeData): Record<string, DoorRuntimeState> {
+  const states: Record<string, DoorRuntimeState> = {};
+  for (const d of maze.doors) {
+    states[d.id] = { isOpen: false, isLocked: d.initialLocked };
+  }
+  return states;
+}
+
+export default function App() {
+  // Initial maze generated & independently graph-verified on boot
+  const [maze, setMaze] = useState<MazeData>(() => generateMaze(DEFAULT_CONFIG));
+  const [viewMode, setViewMode] = useState<ViewMode>('3d');
+  const [theme, setTheme] = useState<MazeTheme>('tunnel');
+  const [showSolution, setShowSolution] = useState(false);
+  const [dockOpen, setDockOpen] = useState(true);
+  const [soundEnabled, setSoundEnabled] = useState(true);
+
+  // Dimension form inputs (strings so users can edit freely before generating)
+  const [inputM, setInputM] = useState(String(DEFAULT_CONFIG.M));
+  const [inputN, setInputN] = useState(String(DEFAULT_CONFIG.N));
+  const [inputK, setInputK] = useState(String(DEFAULT_CONFIG.K));
+  const [inputM0, setInputM0] = useState(String(DEFAULT_CONFIG.M0));
+  const [inputN0, setInputN0] = useState(String(DEFAULT_CONFIG.N0));
+  const [inputK0, setInputK0] = useState(String(DEFAULT_CONFIG.K0));
+  const [inputKeyPercent, setInputKeyPercent] = useState(String(DEFAULT_CONFIG.keyPercent));
+  const [formError, setFormError] = useState<string | null>(null);
+
+  // Synchronized player state across 2D & 3D
+  const playerRef = useRef<PlayerState>(makeInitialPlayer(maze));
+  const [playerHud, setPlayerHud] = useState<PlayerState>(() => ({ ...playerRef.current }));
+  const [layer2D, setLayer2D] = useState<number>(maze.entrance.z);
+
+  // Door & key runtime state
+  const [doorStates, setDoorStates] = useState<Record<string, DoorRuntimeState>>(() =>
+    makeInitialDoorStates(maze),
+  );
+  const [collectedKeys, setCollectedKeys] = useState<Set<number>>(() => new Set());
+  const [isVictory, setIsVictory] = useState(false);
+  const [stepCount, setStepCount] = useState(0);
+
+  // UI feedback
+  const [prompt, setPrompt] = useState<InteractionPrompt | null>(null);
+  const [toast, setToast] = useState<string | null>(null);
+  const toastTimerRef = useRef<number | null>(null);
+  const prevCellRef = useRef<string>(`${maze.entrance.x},${maze.entrance.y},${maze.entrance.z}`);
+
+  const notify = useCallback((msg: string) => {
+    setToast(msg);
+    if (toastTimerRef.current !== null) window.clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = window.setTimeout(() => {
+      setToast(null);
+      toastTimerRef.current = null;
+    }, 3200);
+  }, []);
+
+  useEffect(() => {
+    mazeAudio.enabled = soundEnabled;
+  }, [soundEnabled]);
+
+  useEffect(() => {
+    return () => {
+      if (toastTimerRef.current !== null) window.clearTimeout(toastTimerRef.current);
+    };
+  }, []);
+
+  // Keyboard shortcut: H toggles bottom control dock
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      const tag = (e.target as HTMLElement | null)?.tagName;
+      if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA') return;
+      if (e.code === 'KeyH') {
+        setDockOpen((prev) => !prev);
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, []);
+
+  const handlePlayerSync = useCallback((next: PlayerState) => {
+    setPlayerHud(next);
+    const key = `${next.cellX},${next.cellY},${next.cellZ}`;
+    if (key !== prevCellRef.current) {
+      prevCellRef.current = key;
+      setStepCount((c) => c + 1);
+      // 2D layer always follows player vertically when moving across levels
+      setLayer2D((prevLayer) => (prevLayer !== next.cellZ ? next.cellZ : prevLayer));
+    }
+  }, []);
+
+  const handlePickupKey = useCallback(
+    (lockId: number) => {
+      setCollectedKeys((prev) => {
+        if (prev.has(lockId)) return prev;
+        const next = new Set(prev);
+        next.add(lockId);
+        mazeAudio.playKeyPickup();
+        const spec = getLockSpec(lockId, maze.keys.length);
+        notify(`Найден ${spec.label.toLowerCase()} ключ (${spec.code})`);
+        return next;
+      });
+    },
+    [maze.keys.length, notify],
+  );
+
+  const handleToggleDoor = useCallback(
+    (doorId: string) => {
+      const door = maze.doors.find((d) => d.id === doorId);
+      if (!door) return;
+      setDoorStates((prev) => {
+        const cur = prev[doorId] ?? { isOpen: false, isLocked: door.initialLocked };
+        if (cur.isLocked && door.lockId !== null) {
+          const spec = getLockSpec(door.lockId, maze.keys.length);
+          if (!collectedKeys.has(door.lockId)) {
+            mazeAudio.playLocked();
+            notify(`Дверь заперта. Нужен ${spec.label.toLowerCase()} ключ (${spec.code}).`);
+            return prev;
+          }
+          mazeAudio.playUnlock();
+          notify(`Дверь отперта ключом ${spec.code}`);
+          return {
+            ...prev,
+            [doorId]: { isLocked: false, isOpen: true },
+          };
+        }
+        const nextOpen = !cur.isOpen;
+        mazeAudio.playDoor(nextOpen, theme === 'tunnel');
+        return {
+          ...prev,
+          [doorId]: { ...cur, isOpen: nextOpen },
+        };
+      });
+    },
+    [maze, collectedKeys, theme, notify],
+  );
+
+  const handleReachExit = useCallback(() => {
+    setIsVictory((prev) => {
+      if (prev) return prev;
+      mazeAudio.playVictory();
+      return true;
+    });
+  }, []);
+
+  const handleMoveCell2D = useCallback(
+    (nx: number, ny: number, nz: number, yaw?: number) => {
+      const wc = coordToWorldCenter(nx, ny, nz);
+      const next: PlayerState = {
+        worldX: wc.wx,
+        worldY: wc.wy,
+        worldZ: wc.wz,
+        yaw: yaw ?? playerRef.current.yaw,
+        pitch: playerRef.current.pitch,
+        cellX: nx,
+        cellY: ny,
+        cellZ: nz,
+      };
+      playerRef.current = next;
+      handlePlayerSync({ ...next });
+      setLayer2D(nz);
+
+      // Check key pickup on stepped cell
+      for (const k of maze.keys) {
+        if (k.x === nx && k.y === ny && k.z === nz && !collectedKeys.has(k.lockId)) {
+          handlePickupKey(k.lockId);
+        }
+      }
+
+      // Check exit reached in 2D
+      if (nx === maze.exit.x && ny === maze.exit.y && nz === maze.exit.z) {
+        handleReachExit();
+      }
+    },
+    [maze, collectedKeys, handlePlayerSync, handlePickupKey, handleReachExit],
+  );
+
+  const handleResetToEntrance = useCallback(() => {
+    const p = makeInitialPlayer(maze);
+    playerRef.current = p;
+    setPlayerHud({ ...p });
+    setLayer2D(maze.entrance.z);
+    prevCellRef.current = `${maze.entrance.x},${maze.entrance.y},${maze.entrance.z}`;
+    setIsVictory(false);
+    setStepCount(0);
+    setPrompt(null);
+    notify('Вы вернулись ко входу');
+  }, [maze, notify]);
+
+  const handleGenerate = useCallback(
+    (e?: React.FormEvent) => {
+      if (e) e.preventDefault();
+      const validation = validateMazeConfig(
+        inputM,
+        inputN,
+        inputK,
+        inputM0,
+        inputN0,
+        inputK0,
+        inputKeyPercent,
+      );
+      if (!validation.ok || !validation.config) {
+        setFormError(validation.error ?? 'Проверьте введённые размеры.');
+        return;
+      }
+      setFormError(null);
+
+      const cfg = validation.config;
+      // Sync clamped values into inputs for clarity
+      setInputM0(String(cfg.M0));
+      setInputN0(String(cfg.N0));
+      setInputK0(String(cfg.K0));
+      setInputKeyPercent(String(cfg.keyPercent));
+
+      // Trimmed hedge style only allowed for single-level K = 1
+      if (cfg.K > 1 && theme === 'hedge') {
+        setTheme('brick');
+        notify('Для многоуровневого лабиринта (K > 1) стиль «Кустарник» переключён на «Кирпич».');
+      }
+
+      const nextMaze = generateMaze(cfg);
+      const nextPlayer = makeInitialPlayer(nextMaze);
+      playerRef.current = nextPlayer;
+
+      setMaze(nextMaze);
+      setPlayerHud({ ...nextPlayer });
+      setLayer2D(nextMaze.entrance.z);
+      prevCellRef.current = `${nextMaze.entrance.x},${nextMaze.entrance.y},${nextMaze.entrance.z}`;
+      setDoorStates(makeInitialDoorStates(nextMaze));
+      setCollectedKeys(new Set());
+      setIsVictory(false);
+      setStepCount(0);
+      setPrompt(null);
+
+      const msgs = [...validation.warnings, ...nextMaze.warnings];
+      if (msgs.length > 0) {
+        notify(msgs[0]);
+      } else if (!nextMaze.verification.valid) {
+        notify(nextMaze.verification.errors[0] ?? 'Ошибка проверки графа лабиринта.');
+      }
+    },
+    [inputM, inputN, inputK, inputM0, inputN0, inputK0, inputKeyPercent, theme, notify],
+  );
+
+  const handleSwitchTheme = (nextTheme: MazeTheme) => {
+    if (nextTheme === 'hedge' && maze.config.K > 1) {
+      notify('Стиль «Стриженный кустарник» доступен только для K = 1.');
+      return;
+    }
+    setTheme(nextTheme);
+  };
+
+  const totalKeys = maze.keys.length;
+  const totalCells = maze.config.M * maze.config.N * maze.config.K;
+  const normalDoorsCount = useMemo(() => maze.doors.filter((d) => d.kind === 'normal').length, [maze]);
+  const lockedDoorsCount = useMemo(() => maze.doors.filter((d) => d.kind === 'locked').length, [maze]);
+  const hedgeDisabled = maze.config.K > 1;
+
+  // Deduplicated unique lock colors present in this maze
+  const mazeLockIds = useMemo(() => {
+    const ids = new Set<number>();
+    for (const k of maze.keys) ids.add(k.lockId);
+    return Array.from(ids).sort((a, b) => a - b);
+  }, [maze]);
+
+  return (
+    <div className="relative w-full h-full overflow-hidden bg-[#0E1116] text-[#F3F5F8]">
+      {/* Isolated full-viewport rendering surface */}
+      <div className="w-full h-full">
+        {viewMode === '3d' ? (
+          <Maze3DViewport
+            maze={maze}
+            theme={theme}
+            playerRef={playerRef}
+            doorStates={doorStates}
+            collectedKeys={collectedKeys}
+            showSolution={showSolution}
+            isVictory={isVictory}
+            onPlayerSync={handlePlayerSync}
+            onPickupKey={handlePickupKey}
+            onToggleDoor={handleToggleDoor}
+            onPromptChange={setPrompt}
+            onReachExit={handleReachExit}
+          />
+        ) : (
+          <Maze2DCanvas
+            maze={maze}
+            theme={theme}
+            layer={layer2D}
+            player={playerHud}
+            doorStates={doorStates}
+            collectedKeys={collectedKeys}
+            showSolution={showSolution}
+            onMoveCell={handleMoveCell2D}
+            onToggleDoor={handleToggleDoor}
+            onNotify={notify}
+          />
+        )}
+      </div>
+
+      {/* Minimal Top Bar: solid dark surface (no backdrop-blur over WebGL) */}
+      <header className="fixed top-0 left-0 right-0 z-20 flex items-center justify-between gap-6 px-4 sm:px-6 h-13 bg-[#10141B]/92 border-b border-white/10">
+        {/* Zone 1: Brand wordmark */}
+        <h1 className="text-base font-semibold tracking-tight text-[#F3F5F8] whitespace-nowrap shrink-0">
+          3D Лабиринт
+        </h1>
+
+        {/* Zone 2: Clean unboxed live position & keys readout */}
+        <div className="hidden md:flex items-center gap-3 text-xs text-[#98A2B3] whitespace-nowrap overflow-hidden">
+          <span className="tabular-nums">
+            Слой <strong className="text-[#F3F5F8] font-medium">{playerHud.cellZ + 1}/{maze.config.K}</strong>
+          </span>
+          <span aria-hidden="true" className="text-white/20">·</span>
+          <span className="font-mono-nums">
+            ({playerHud.cellX + 1}, {playerHud.cellY + 1}, {playerHud.cellZ + 1})
+          </span>
+          {totalKeys > 0 && (
+            <>
+              <span aria-hidden="true" className="text-white/20">·</span>
+              <span className="flex items-center gap-1.5">
+                <KeyRound className="w-3.5 h-3.5 text-[#E5A93C]" aria-hidden="true" />
+                {mazeLockIds.length <= 8 && mazeLockIds.map((id) => {
+                  const spec = getLockSpec(id, maze.keys.length);
+                  const has = collectedKeys.has(id);
+                  return (
+                    <span
+                      key={id}
+                      className="font-mono-nums font-semibold"
+                      style={{
+                        color: has ? spec.hex : 'rgba(255,255,255,0.28)',
+                      }}
+                      title={`${spec.label} ключ (${has ? 'найден' : 'не найден'})`}
+                    >
+                      {spec.code}
+                    </span>
+                  );
+                })}
+                <span className="tabular-nums text-[#98A2B3]">
+                  {mazeLockIds.length > 8 ? `Ключи: ${collectedKeys.size}/${mazeLockIds.length}` : `${collectedKeys.size}/${mazeLockIds.length}`}
+                </span>
+              </span>
+            </>
+          )}
+        </div>
+
+        {/* Zone 3: 2D/3D switcher + sound toggle */}
+        <div className="flex items-center gap-2 shrink-0">
+          <div className="flex items-center p-0.5 bg-white/[0.06] rounded-md border border-white/10" role="group" aria-label="Режим отображения">
+            <button
+              type="button"
+              onClick={() => {
+                setViewMode('2d');
+                setPrompt(null);
+                setLayer2D(playerRef.current.cellZ);
+              }}
+              className={`px-3 py-1 text-xs font-medium rounded transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                viewMode === '2d'
+                  ? 'bg-[#E5A93C] text-[#0E1116]'
+                  : 'text-[#C6CEDB] hover:text-white'
+              }`}
+            >
+              2D
+            </button>
+            <button
+              type="button"
+              onClick={() => setViewMode('3d')}
+              className={`px-3 py-1 text-xs font-medium rounded transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                viewMode === '3d'
+                  ? 'bg-[#E5A93C] text-[#0E1116]'
+                  : 'text-[#C6CEDB] hover:text-white'
+              }`}
+            >
+              3D
+            </button>
+          </div>
+
+          <button
+            type="button"
+            onClick={() => setSoundEnabled((s) => !s)}
+            className="p-1.5 rounded-md text-[#98A2B3] hover:text-white hover:bg-white/[0.08] transition-colors cursor-pointer"
+            title={soundEnabled ? 'Выключить звук' : 'Включить звук'}
+            aria-label={soundEnabled ? 'Выключить звук' : 'Включить звук'}
+          >
+            {soundEnabled ? <Volume2 className="w-4 h-4" /> : <VolumeX className="w-4 h-4" />}
+          </button>
+        </div>
+      </header>
+
+      {/* Center subtle crosshair & contextual interaction hint in 3D mode */}
+      {viewMode === '3d' && !isVictory && (
+        <>
+          <div className="pointer-events-none fixed inset-0 z-10 flex items-center justify-center">
+            <div className="w-1.5 h-1.5 rounded-full bg-white/60 ring-1 ring-black/40" />
+          </div>
+          {prompt && (
+            <div className="fixed left-1/2 top-[56%] -translate-x-1/2 z-20 flex flex-col items-center gap-0.5 pointer-events-auto">
+              <button
+                type="button"
+                onClick={() => {
+                  if (prompt.doorId) handleToggleDoor(prompt.doorId);
+                }}
+                className={`px-3.5 py-1.5 rounded-md text-xs font-medium bg-[#12161E]/92 border border-white/15 text-[#F3F5F8] transition-colors ${
+                  prompt.doorId ? 'hover:bg-[#1D2430] cursor-pointer' : 'pointer-events-none'
+                }`}
+                style={prompt.accentHex ? { borderColor: prompt.accentHex } : undefined}
+              >
+                {prompt.label}
+              </button>
+              {prompt.sublabel && (
+                <span className="text-[11px] text-white/75 drop-shadow">
+                  {prompt.sublabel}
+                </span>
+              )}
+            </div>
+          )}
+        </>
+      )}
+
+      {/* Quiet transient notification toast */}
+      {toast && (
+        <div
+          role="status"
+          className="pointer-events-none fixed top-16 left-1/2 -translate-x-1/2 z-30 px-4 py-1.5 rounded-md bg-[#161C26]/95 border border-white/15 text-xs text-[#F3F5F8]"
+        >
+          {toast}
+        </div>
+      )}
+
+      {/* Victory Overlay */}
+      {isVictory && (
+        <div className="fixed inset-0 z-30 flex items-center justify-center bg-black/55 p-4">
+          <div className="w-full max-w-sm rounded-xl bg-[#161B22] border border-white/15 p-6 text-center shadow-2xl">
+            <h2 className="text-xl font-semibold text-[#F3F5F8] tracking-tight">
+              Выход найден
+            </h2>
+            <p className="mt-2 text-sm text-[#98A2B3]">
+              Вы успешно прошли лабиринт {maze.config.M}×{maze.config.N}×{maze.config.K}.
+            </p>
+            <div className="mt-5 flex items-center justify-center gap-4 text-xs text-[#98A2B3] border-y border-white/10 py-3">
+              <span className="tabular-nums">
+                Переходов: <strong className="text-[#F3F5F8]">{stepCount}</strong>
+              </span>
+              <span aria-hidden="true">·</span>
+              <span className="tabular-nums">
+                Оптимум: <strong className="text-[#E5A93C]">{maze.verification.shortestPathLength}</strong>
+              </span>
+              {totalKeys > 0 && (
+                <>
+                  <span aria-hidden="true">·</span>
+                  <span className="tabular-nums">
+                    Ключи: <strong className="text-[#F3F5F8]">{collectedKeys.size}/{mazeLockIds.length}</strong>
+                  </span>
+                </>
+              )}
+            </div>
+            <div className="mt-5 flex items-center justify-center gap-2.5">
+              <button
+                type="button"
+                onClick={handleResetToEntrance}
+                className="px-4 py-2 text-xs font-medium rounded-md border border-white/15 text-[#E4E7EC] hover:bg-white/[0.06] transition-colors cursor-pointer whitespace-nowrap"
+              >
+                Вернуться ко входу
+              </button>
+              <button
+                type="button"
+                onClick={() => handleGenerate()}
+                className="px-4 py-2 text-xs font-semibold rounded-md bg-[#E5A93C] text-[#0E1116] hover:bg-[#F0B84F] transition-colors cursor-pointer whitespace-nowrap"
+              >
+                Новый лабиринт
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Collapsible Bottom Control Dock (zero mid-viewport occlusion) */}
+      <div className="fixed bottom-3 left-1/2 -translate-x-1/2 z-20 w-[min(1060px,96vw)] flex flex-col items-center">
+        <button
+          type="button"
+          onClick={() => setDockOpen((v) => !v)}
+          className="mb-1 flex items-center gap-1.5 px-3 py-1 rounded-t-md bg-[#12161E]/95 border border-b-0 border-white/12 text-[11px] font-medium text-[#C6CEDB] hover:text-white transition-colors cursor-pointer whitespace-nowrap"
+          aria-expanded={dockOpen}
+        >
+          {dockOpen ? <ChevronDown className="w-3.5 h-3.5" /> : <ChevronUp className="w-3.5 h-3.5" />}
+          {dockOpen ? 'Скрыть панель (H)' : 'Показать панель (H)'}
+        </button>
+
+        {dockOpen && (
+          <form
+            onSubmit={handleGenerate}
+            className="w-full rounded-xl bg-[#12161E]/95 border border-white/12 px-4 py-3 flex flex-col gap-2.5"
+          >
+            {/* Row 1: Dimensions, Style, 2D Layer, Actions */}
+            <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2.5">
+              {/* Dimensions group */}
+              <div className="flex flex-wrap items-center gap-3 text-xs">
+                <div className="flex items-center gap-1.5">
+                  <span className="text-[#98A2B3] whitespace-nowrap">Размер</span>
+                  <label className="flex items-center gap-1">
+                    <span className="sr-only">M (X)</span>
+                    <input
+                      type="number"
+                      min={1}
+                      max={256}
+                      value={inputM}
+                      onChange={(e) => setInputM(e.target.value)}
+                      className="w-14 px-1.5 py-1 text-center rounded bg-white/[0.06] border border-white/12 text-xs font-mono-nums text-white"
+                      title="M — клетки по оси X (1–256)"
+                    />
+                  </label>
+                  <span className="text-white/30">×</span>
+                  <label className="flex items-center gap-1">
+                    <span className="sr-only">N (Y)</span>
+                    <input
+                      type="number"
+                      min={1}
+                      max={256}
+                      value={inputN}
+                      onChange={(e) => setInputN(e.target.value)}
+                      className="w-14 px-1.5 py-1 text-center rounded bg-white/[0.06] border border-white/12 text-xs font-mono-nums text-white"
+                      title="N — клетки по оси Y (1–256)"
+                    />
+                  </label>
+                  <span className="text-white/30">×</span>
+                  <label className="flex items-center gap-1">
+                    <span className="sr-only">K (Z)</span>
+                    <input
+                      type="number"
+                      min={1}
+                      max={64}
+                      value={inputK}
+                      onChange={(e) => setInputK(e.target.value)}
+                      className="w-12 px-1.5 py-1 text-center rounded bg-white/[0.06] border border-white/12 text-xs font-mono-nums text-white"
+                      title="K — уровни по оси Z (1–64)"
+                    />
+                  </label>
+                </div>
+
+                <div className="flex items-center gap-1.5">
+                  <span className="text-[#98A2B3] whitespace-nowrap">Зал макс.</span>
+                  <input
+                    type="number"
+                    min={1}
+                    max={256}
+                    value={inputM0}
+                    onChange={(e) => setInputM0(e.target.value)}
+                    className="w-12 px-1.5 py-1 text-center rounded bg-white/[0.06] border border-white/12 text-xs font-mono-nums text-white"
+                    title="M0 — макс. размер зала по X (1–256)"
+                  />
+                  <span className="text-white/30">×</span>
+                  <input
+                    type="number"
+                    min={1}
+                    max={256}
+                    value={inputN0}
+                    onChange={(e) => setInputN0(e.target.value)}
+                    className="w-12 px-1.5 py-1 text-center rounded bg-white/[0.06] border border-white/12 text-xs font-mono-nums text-white"
+                    title="N0 — макс. размер зала по Y (1–256)"
+                  />
+                  <span className="text-white/30">×</span>
+                  <input
+                    type="number"
+                    min={1}
+                    max={64}
+                    value={inputK0}
+                    onChange={(e) => setInputK0(e.target.value)}
+                    className="w-11 px-1.5 py-1 text-center rounded bg-white/[0.06] border border-white/12 text-xs font-mono-nums text-white"
+                    title="K0 — макс. размер зала по Z (1–64)"
+                  />
+                </div>
+
+                <label className="flex items-center gap-1.5">
+                  <span className="text-[#98A2B3] whitespace-nowrap">Ключи %</span>
+                  <input
+                    type="number"
+                    min={0}
+                    max={100}
+                    value={inputKeyPercent}
+                    onChange={(e) => setInputKeyPercent(e.target.value)}
+                    className="w-13 px-1.5 py-1 text-center rounded bg-white/[0.06] border border-white/12 text-xs font-mono-nums text-white"
+                    title="Процент запертых дверей с ключами от общего числа дверей (0–100%)"
+                  />
+                </label>
+
+                {/* Style selector */}
+                <div className="flex items-center p-0.5 bg-white/[0.05] rounded-md border border-white/10" role="group" aria-label="Стиль оформления">
+                  <button
+                    type="button"
+                    onClick={() => handleSwitchTheme('tunnel')}
+                    className={`px-2.5 py-1 text-xs rounded transition-colors whitespace-nowrap cursor-pointer ${
+                      theme === 'tunnel' ? 'bg-white/15 text-white font-medium' : 'text-[#98A2B3] hover:text-white'
+                    }`}
+                  >
+                    Туннель
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleSwitchTheme('brick')}
+                    className={`px-2.5 py-1 text-xs rounded transition-colors whitespace-nowrap cursor-pointer ${
+                      theme === 'brick' ? 'bg-white/15 text-white font-medium' : 'text-[#98A2B3] hover:text-white'
+                    }`}
+                  >
+                    Кирпич
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleSwitchTheme('hedge')}
+                    disabled={hedgeDisabled}
+                    title={hedgeDisabled ? 'Доступно только для K = 1' : 'Стриженный кустарник (открытое небо)'}
+                    className={`px-2.5 py-1 text-xs rounded transition-colors whitespace-nowrap ${
+                      hedgeDisabled
+                        ? 'text-white/25 cursor-not-allowed'
+                        : theme === 'hedge'
+                          ? 'bg-white/15 text-white font-medium cursor-pointer'
+                          : 'text-[#98A2B3] hover:text-white cursor-pointer'
+                    }`}
+                  >
+                    Кустарник
+                  </button>
+                </div>
+
+                {/* Layer selector for 2D mode */}
+                {viewMode === '2d' && maze.config.K > 1 && (
+                  <div className="flex items-center gap-1 border border-white/10 rounded-md px-1.5 py-0.5 bg-white/[0.04]">
+                    <span className="text-[11px] text-[#98A2B3] mr-1">Слой</span>
+                    <button
+                      type="button"
+                      onClick={() => setLayer2D((l) => Math.max(0, l - 1))}
+                      disabled={layer2D === 0}
+                      className="px-1.5 py-0.5 text-xs rounded hover:bg-white/10 disabled:opacity-30 cursor-pointer"
+                      aria-label="Слой ниже"
+                    >
+                      −
+                    </button>
+                    <span className="font-mono-nums text-xs text-white min-w-[2.4rem] text-center">
+                      {layer2D + 1}/{maze.config.K}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setLayer2D((l) => Math.min(maze.config.K - 1, l + 1))}
+                      disabled={layer2D === maze.config.K - 1}
+                      className="px-1.5 py-0.5 text-xs rounded hover:bg-white/10 disabled:opacity-30 cursor-pointer"
+                      aria-label="Слой выше"
+                    >
+                      +
+                    </button>
+                  </div>
+                )}
+              </div>
+
+              {/* Action Buttons */}
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="submit"
+                  className="flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold rounded-md bg-[#E5A93C] text-[#0E1116] hover:bg-[#F0B84F] transition-colors whitespace-nowrap cursor-pointer"
+                >
+                  <RefreshCw className="w-3.5 h-3.5" aria-hidden="true" />
+                  Сгенерировать
+                </button>
+                <button
+                  type="button"
+                  onClick={handleResetToEntrance}
+                  className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md border border-white/12 text-[#E4E7EC] hover:bg-white/[0.06] transition-colors whitespace-nowrap cursor-pointer"
+                >
+                  <RotateCcw className="w-3.5 h-3.5" aria-hidden="true" />
+                  Ко входу
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setShowSolution((s) => !s)}
+                  className={`flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md border transition-colors whitespace-nowrap cursor-pointer ${
+                    showSolution
+                      ? 'border-sky-400/60 bg-sky-400/15 text-sky-200'
+                      : 'border-white/12 text-[#E4E7EC] hover:bg-white/[0.06]'
+                  }`}
+                >
+                  {showSolution ? (
+                    <EyeOff className="w-3.5 h-3.5" aria-hidden="true" />
+                  ) : (
+                    <Eye className="w-3.5 h-3.5" aria-hidden="true" />
+                  )}
+                  {showSolution ? 'Скрыть решение' : 'Показать решение'}
+                </button>
+              </div>
+            </div>
+
+            {/* Validation error */}
+            {formError && (
+              <div role="alert" className="text-xs text-rose-400 bg-rose-500/10 border border-rose-500/25 rounded-md px-3 py-1.5">
+                {formError}
+              </div>
+            )}
+
+            {/* Row 2: Unboxed Stats & Controls Hint */}
+            <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1 pt-2 border-t border-white/[0.08] text-[11px] text-[#98A2B3]">
+              <div className="flex flex-wrap items-center gap-2 tabular-nums">
+                <span>
+                  Клеток: <strong className="text-[#E4E7EC] font-medium">{totalCells}</strong>
+                </span>
+                <span aria-hidden="true" className="text-white/20">·</span>
+                <span>
+                  Залов: <strong className="text-[#E4E7EC] font-medium">{maze.rooms.length}</strong>
+                  {maze.targetRoomCount > 0 && maze.rooms.length < maze.targetRoomCount
+                    ? ` (из ${maze.targetRoomCount})`
+                    : ''}
+                </span>
+                <span aria-hidden="true" className="text-white/20">·</span>
+                <span>
+                  Дверей: <strong className="text-[#E4E7EC] font-medium">{normalDoorsCount}</strong>
+                  {lockedDoorsCount > 0 ? ` + ${lockedDoorsCount} зап. (${maze.config.keyPercent}%)` : ` (${maze.config.keyPercent}%)`}
+                </span>
+                <span aria-hidden="true" className="text-white/20">·</span>
+                <span>
+                  Путь: <strong className="text-[#E5A93C] font-medium">{maze.verification.shortestPathLength}</strong>
+                </span>
+                <span aria-hidden="true" className="text-white/20">·</span>
+                <span
+                  className={maze.verification.valid ? 'text-emerald-400' : 'text-rose-400'}
+                  title={
+                    maze.verification.valid && totalKeys > 0
+                      ? 'Все двери не обходятся, все ключи собираемы и строго нужны для выхода'
+                      : undefined
+                  }
+                >
+                  {maze.verification.valid
+                    ? totalKeys > 0
+                      ? 'Граф проверен · все ключи нужны'
+                      : 'Граф проверен'
+                    : 'Ошибка графа'}
+                </span>
+              </div>
+
+              <div className="text-[#8B95A7] whitespace-nowrap overflow-hidden text-ellipsis max-w-full">
+                {viewMode === '3d'
+                  ? 'WASD — движение · Мышь / ←→ — обзор · E — дверь · Space / Q — лестница'
+                  : 'WASD / стрелки / клик — шаг · E — дверь · Q / E — этажи'}
+              </div>
+            </div>
+          </form>
+        )}
+      </div>
+    </div>
+  );
+}
