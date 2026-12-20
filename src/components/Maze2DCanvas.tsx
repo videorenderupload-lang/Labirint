@@ -534,15 +534,18 @@ export const Maze2DCanvas: React.FC<Maze2DCanvasProps> = ({
           e.preventDefault();
           tryStep(0, -1, 0, 0);
           break;
+        case 'KeyE':
+        case 'PageUp':
+          e.preventDefault();
+          tryStep(0, 0, 1);
+          break;
         case 'KeyQ':
         case 'PageDown':
           e.preventDefault();
           tryStep(0, 0, -1);
           break;
-        case 'KeyE':
-        case 'PageUp':
+        case 'Space':
           e.preventDefault();
-          // Prefer toggling adjacent door if any; else go up a ladder if possible
           {
             const idx = cellIndex(player.cellX, player.cellY, player.cellZ, maze.config.M, maze.config.N);
             const mask = maze.passages[idx];
@@ -562,7 +565,7 @@ export const Maze2DCanvas: React.FC<Maze2DCanvasProps> = ({
               }
             }
             if (foundDoor) onToggleDoor(foundDoor);
-            else if (mask & DIR_PZ) tryStep(0, 0, 1);
+            else onNotify('Рядом нет двери.');
           }
           break;
       }

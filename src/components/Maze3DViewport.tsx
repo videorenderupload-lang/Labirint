@@ -1159,11 +1159,11 @@ export const Maze3DViewport: React.FC<Maze3DViewportProps> = ({
 
       keysDown.add(e.code);
 
-      if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Space'].includes(e.code)) {
+      if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Space', 'PageUp', 'PageDown'].includes(e.code)) {
         e.preventDefault();
       }
 
-      if (e.code === 'KeyE') {
+      if (e.code === 'Space') {
         const d = findNearestInteractableDoor();
         if (d) {
           onToggleDoorRef.current(d.data.id);
@@ -1346,7 +1346,7 @@ export const Maze3DViewport: React.FC<Maze3DViewportProps> = ({
 
       // Vertical ladder climbing between Z levels
       const nearLad = isNearLadder();
-      const climbUp = keysDown.has('Space') || keysDown.has('KeyR') || keysDown.has('PageUp');
+      const climbUp = keysDown.has('KeyE') || keysDown.has('KeyR') || keysDown.has('PageUp');
       const climbDown = keysDown.has('KeyQ') || keysDown.has('KeyC') || keysDown.has('PageDown');
       const minFloorY = 0;
       const maxFloorY = (m.config.K - 1) * LEVEL_HEIGHT;
@@ -1447,14 +1447,14 @@ export const Maze3DViewport: React.FC<Maze3DViewportProps> = ({
           const spec = getLockSpec(doorNear.data.lockId, m.keys.length);
           const hasKey = collectedKeysRef.current.has(doorNear.data.lockId);
           nextPrompt = {
-            label: hasKey ? `E — отпереть (${spec.label} ${spec.code})` : `Заперто · нужен ключ ${spec.code}`,
+            label: hasKey ? `Space — отпереть (${spec.label} ${spec.code})` : `Заперто · нужен ключ ${spec.code}`,
             sublabel: hasKey ? 'или клик мышью' : `Найдите ${spec.label.toLowerCase()} ключ`,
             accentHex: spec.hex,
             doorId: doorNear.data.id,
           };
         } else {
           nextPrompt = {
-            label: st && st.isOpen ? 'E — закрыть дверь' : 'E — открыть дверь',
+            label: st && st.isOpen ? 'Space — закрыть дверь' : 'Space — открыть дверь',
             sublabel: 'или клик мышью',
             doorId: doorNear.data.id,
           };
@@ -1463,7 +1463,7 @@ export const Maze3DViewport: React.FC<Maze3DViewportProps> = ({
         const parts: string[] = [];
         const cIdx = cellIndex(p.cellX, p.cellY, p.cellZ, m.config.M, m.config.N);
         const cMask = m.passages[cIdx];
-        if ((cMask & DIR_PZ) !== 0) parts.push('Space — вверх');
+        if ((cMask & DIR_PZ) !== 0) parts.push('E — вверх');
         if ((cMask & DIR_NZ) !== 0) parts.push('Q — вниз');
         if (parts.length > 0) {
           nextPrompt = {

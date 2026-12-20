@@ -775,8 +775,8 @@ export default function App() {
 
               <div className="text-[#8B95A7] whitespace-nowrap overflow-hidden text-ellipsis max-w-full">
                 {viewMode === '3d'
-                  ? 'WASD — движение · Мышь / ←→ — обзор · E — дверь · Space / Q — лестница'
-                  : 'WASD / стрелки / клик — шаг · E — дверь · Q / E — этажи'}
+                  ? 'WASD — движение · Мышь / ←→ — обзор · Space — дверь · E / Q — лестница'
+                  : 'WASD / стрелки / клик — шаг · Space — дверь · E / Q — этажи'}
               </div>
             </div>
           </form>
