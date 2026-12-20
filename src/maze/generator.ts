@@ -243,9 +243,11 @@ function placeDoorsAndKeys(
 
   // 1. Strictly restrict ALL doors (ordinary & locked) to 3D graph bridge edges
   const bridgeSet = findBridgeEdges(config, passages);
-  const bridgeCandidates: string[] = [];
+  const bridgesByZ: string[][] = Array.from({ length: K }, () => []);
+  let totalBridgeCandidates = 0;
 
   for (let z = 0; z < K; z++) {
+    const bucket = bridgesByZ[z];
     for (let y = 0; y < N; y++) {
       for (let x = 0; x < M; x++) {
         const i1 = cellIndex(x, y, z, M, N);
@@ -257,7 +259,10 @@ function placeDoorsAndKeys(
           const r2 = roomMap[i2];
           if (!(r1 !== -1 && r1 === r2) && i1 !== startIdx && i2 !== startIdx) {
             const ek = `${x},${y},${z},x`;
-            if (bridgeSet.has(ek)) bridgeCandidates.push(ek);
+            if (bridgeSet.has(ek)) {
+              bucket.push(ek);
+              totalBridgeCandidates++;
+            }
           }
         }
         if ((mask & DIR_PY) !== 0 && y + 1 < N) {
@@ -265,15 +270,29 @@ function placeDoorsAndKeys(
           const r2 = roomMap[i2];
           if (!(r1 !== -1 && r1 === r2) && i1 !== startIdx && i2 !== startIdx) {
             const ek = `${x},${y},${z},y`;
-            if (bridgeSet.has(ek)) bridgeCandidates.push(ek);
+            if (bridgeSet.has(ek)) {
+              bucket.push(ek);
+              totalBridgeCandidates++;
+            }
           }
         }
       }
     }
   }
 
-  if (bridgeCandidates.length === 0) {
+  if (totalBridgeCandidates === 0) {
     return { doors, doorByEdge, keys, keyByCell };
+  }
+
+  // Shuffle each Z-level bucket so door placement never favors Z = 0 or top-left corners
+  for (let z = 0; z < K; z++) {
+    const bucket = bridgesByZ[z];
+    for (let i = bucket.length - 1; i > 0; i--) {
+      const j = Math.floor(rng() * (i + 1));
+      const tmp = bucket[i];
+      bucket[i] = bucket[j];
+      bucket[j] = tmp;
+    }
   }
 
   // Full unlocked distance field + parent tree from entrance
@@ -313,7 +332,7 @@ function placeDoorsAndKeys(
   // Place non-bypassable bridge doors
   const targetDoors = Math.max(
     1,
-    Math.min(400, Math.floor(total * 0.14), Math.ceil(bridgeCandidates.length * 0.18)),
+    Math.min(400, Math.floor(total * 0.14), Math.ceil(totalBridgeCandidates * 0.18)),
   );
   const cellDoorCount = new Uint8Array(total);
   const tryAddDoor = (ek: string, requireRoomBoundary: boolean): boolean => {
@@ -353,23 +372,42 @@ function placeDoorsAndKeys(
     }
   }
 
-  const maxScan = Math.min(bridgeCandidates.length, targetDoors * 14 + 80);
+  // Round-robin across Z levels so every level receives its fair share of doors
+  const addRoundRobinDoors = (requireRoomBoundary: boolean, maxAttempts: number) => {
+    const cursors = new Int32Array(K);
+    const activeZ: number[] = [];
+    for (let z = 0; z < K; z++) {
+      if (bridgesByZ[z].length > 0) activeZ.push(z);
+    }
+    let attempts = 0;
+    let madeProgress = true;
+    while (doors.length < targetDoors && attempts < maxAttempts && madeProgress) {
+      madeProgress = false;
+      for (let zi = 0; zi < activeZ.length && doors.length < targetDoors && attempts < maxAttempts; zi++) {
+        const z = activeZ[zi];
+        const bucket = bridgesByZ[z];
+        let cur = cursors[z];
+        while (cur < bucket.length && attempts < maxAttempts) {
+          const ek = bucket[cur++];
+          attempts++;
+          if (tryAddDoor(ek, requireRoomBoundary)) {
+            madeProgress = true;
+            break;
+          }
+        }
+        cursors[z] = cur;
+        if (cur < bucket.length) madeProgress = true;
+      }
+    }
+  };
 
-  // Pass 1: room-boundary bridge doorways (true single-entrance room doors)
-  for (let s = 0; s < maxScan && doors.length < targetDoors; s++) {
-    const ek = bridgeCandidates.length <= maxScan
-      ? bridgeCandidates[s]
-      : bridgeCandidates[Math.floor(rng() * bridgeCandidates.length)];
-    tryAddDoor(ek, true);
-  }
+  const maxScan = Math.min(totalBridgeCandidates, targetDoors * 18 + 120);
 
-  // Pass 2: remaining doors strictly on corridor bridge edges
-  for (let s = 0; s < maxScan * 2 && doors.length < targetDoors; s++) {
-    const ek = bridgeCandidates.length <= maxScan * 2 && s < bridgeCandidates.length
-      ? bridgeCandidates[s]
-      : bridgeCandidates[Math.floor(rng() * bridgeCandidates.length)];
-    tryAddDoor(ek, false);
-  }
+  // Pass 1: room-boundary bridge doorways balanced across all levels
+  addRoundRobinDoors(true, maxScan);
+
+  // Pass 2: remaining corridor bridge doors balanced across all levels
+  addRoundRobinDoors(false, maxScan * 2);
 
   // 2. Compute exact target number of locked doors from user-configured percentage
   const targetLocks = config.keyPercent <= 0
@@ -561,6 +599,14 @@ function placeDoorsAndKeys(
   }
 
   const compFreeCount = new Int32Array(compCounts);
+  // Track free eligible cells per (component, Z level) so multi-level balancing is exact & O(K)
+  const compZFree = new Int32Array(numComps * K);
+  for (let u = 0; u < total; u++) {
+    if (u === startIdx || u === endIdx) continue;
+    const c = compOf[u];
+    const z = Math.floor(u / MN);
+    compZFree[c * K + z]++;
+  }
   for (let c = 0; c < numComps; c++) {
     const rep = compBestCell[c];
     if (rep !== -1) {
@@ -588,8 +634,49 @@ function placeDoorsAndKeys(
   // 4. Super-Tree lock state & tiny exact verifier (runs in ~0.05-0.2ms!)
   const doorLockId = new Int32Array(numDoors).fill(-1);
   const keyCompOfLock = new Int32Array(targetLocks).fill(-1);
+  const keyZOfLock = new Int32Array(targetLocks).fill(-1);
   const doorOfLock = new Int32Array(targetLocks).fill(-1);
+  const usedPerZ = new Int32Array(K);
   let lockedCount = 0;
+
+  const pickBestZInComp = (c: number): number => {
+    const base = c * K;
+    let bestZ = -1;
+    let bestLoad = Infinity;
+    for (let z = 0; z < K; z++) {
+      if (compZFree[base + z] <= 0) continue;
+      const load = usedPerZ[z];
+      if (load < bestLoad || (load === bestLoad && z > bestZ && rng() > 0.35)) {
+        bestLoad = load;
+        bestZ = z;
+      }
+    }
+    return bestZ;
+  };
+
+  const assignKeyCompAndZ = (lid: number, c: number): number => {
+    const z = pickBestZInComp(c);
+    keyCompOfLock[lid] = c;
+    keyZOfLock[lid] = z;
+    compFreeCount[c]--;
+    if (z >= 0) {
+      compZFree[c * K + z]--;
+      usedPerZ[z]++;
+    }
+    return z;
+  };
+
+  const releaseKeyCompAndZ = (lid: number): void => {
+    const c = keyCompOfLock[lid];
+    const z = keyZOfLock[lid];
+    if (c >= 0) compFreeCount[c]++;
+    if (c >= 0 && z >= 0) {
+      compZFree[c * K + z]++;
+      usedPerZ[z]--;
+    }
+    keyCompOfLock[lid] = -1;
+    keyZOfLock[lid] = -1;
+  };
 
   const visComp = new Int32Array(numComps);
   const tq = new Int32Array(numComps);
@@ -727,7 +814,21 @@ function placeDoorsAndKeys(
       minKeyDist = Math.sqrt(dx * dx + dy * dy + dz * dz);
     }
 
-    return farBonus + distScore + minKeyDist * 1.15 + deadBonus + sideBonus + segBonus + rng() * 3.5;
+    // Strong Z-level balancing when K > 1: strongly favor components containing the least-populated Z levels
+    let zBalanceScore = 0;
+    if (K > 1) {
+      const bestZ = pickBestZInComp(c);
+      if (bestZ >= 0) {
+        let minUsed = Infinity;
+        for (let z = 0; z < K; z++) {
+          if (usedPerZ[z] < minUsed) minUsed = usedPerZ[z];
+        }
+        const excess = usedPerZ[bestZ] - minUsed;
+        zBalanceScore = -excess * 26;
+      }
+    }
+
+    return zBalanceScore + farBonus + distScore + minKeyDist * 1.15 + deadBonus + sideBonus + segBonus + rng() * 3.5;
   };
 
   const getRankedReachableComps = (
@@ -764,7 +865,7 @@ function placeDoorsAndKeys(
       const c = ranked[i];
       keyCompOfLock[newLockId] = c;
       if (checkTreeValid(newLockId + 1, false)) {
-        compFreeCount[c]--;
+        assignKeyCompAndZ(newLockId, c);
         lockedCount++;
         return true;
       }
@@ -819,7 +920,8 @@ function placeDoorsAndKeys(
         }
       }
       if (hasMandatoryKey) {
-        wrapCandidates.push({ dIdx, score: compMaxDist[ch] + rng() * 10 });
+        const doorZLoad = K > 1 ? usedPerZ[doors[dIdx].z] : 0;
+        wrapCandidates.push({ dIdx, score: compMaxDist[ch] - doorZLoad * 8 + rng() * 10 });
       }
     }
     wrapCandidates.sort((a, b) => b.score - a.score);
@@ -837,7 +939,7 @@ function placeDoorsAndKeys(
         const c = ranked[ci];
         keyCompOfLock[newLockId] = c;
         if (checkTreeValid(newLockId + 1, true)) {
-          compFreeCount[c]--;
+          assignKeyCompAndZ(newLockId, c);
           lockedCount++;
           added = true;
           break;
@@ -867,7 +969,8 @@ function placeDoorsAndKeys(
         }
         if (!foundFree) continue;
       }
-      sideCandidates.push({ dIdx, score: compMaxDist[ch] + rng() * 12 });
+      const doorZLoad = K > 1 ? usedPerZ[doors[dIdx].z] : 0;
+      sideCandidates.push({ dIdx, score: compMaxDist[ch] - doorZLoad * 10 + rng() * 12 });
     }
     sideCandidates.sort((a, b) => b.score - a.score);
 
@@ -896,12 +999,17 @@ function placeDoorsAndKeys(
       const candidateLocks = lockByRegion.get(sReg);
       if (!candidateLocks || candidateLocks.length === 0) continue;
 
-      // Pick deepest free target component inside subtree(ch)
+      // Pick deepest free target component inside subtree(ch), preferring under-populated Z levels
       let targetC = -1;
       let bestTargetScore = -Infinity;
       for (let c = 0; c < numComps; c++) {
         if (compFreeCount[c] > 0 && isInSubtree(ch, c)) {
-          const ts = compMaxDist[c] + (compHasDeadEnd[c] ? 5 : 0) + rng() * 3;
+          let zBoost = 0;
+          if (K > 1) {
+            const bz = pickBestZInComp(c);
+            if (bz >= 0) zBoost = -usedPerZ[bz] * 22;
+          }
+          const ts = zBoost + compMaxDist[c] + (compHasDeadEnd[c] ? 5 : 0) + rng() * 3;
           if (ts > bestTargetScore) {
             bestTargetScore = ts;
             targetC = c;
@@ -912,13 +1020,13 @@ function placeDoorsAndKeys(
 
       const mLock = candidateLocks[Math.floor(rng() * candidateLocks.length)];
       const oldC = keyCompOfLock[mLock];
+      const oldZ = keyZOfLock[mLock];
       // Guard: do not tuck m's key behind a door that sits inside m's own protected subtree
       if (isInSubtree(childCompOfDoor[doorOfLock[mLock]], ch)) continue;
 
       // Tentatively relocate k_m into targetC inside subtree(ch)
-      keyCompOfLock[mLock] = targetC;
-      compFreeCount[oldC]++;
-      compFreeCount[targetC]--;
+      releaseKeyCompAndZ(mLock);
+      assignKeyCompAndZ(mLock, targetC);
 
       const ranked = getRankedReachableComps(sDoor, lockedCount, true, -1);
       const newLockId = lockedCount;
@@ -929,7 +1037,7 @@ function placeDoorsAndKeys(
         const keyC = ranked[ci];
         keyCompOfLock[newLockId] = keyC;
         if (checkTreeValid(newLockId + 1, true)) {
-          compFreeCount[keyC]--;
+          assignKeyCompAndZ(newLockId, keyC);
           lockedCount++;
           added = true;
           break;
@@ -941,9 +1049,14 @@ function placeDoorsAndKeys(
         doorLockId[sDoor] = -1;
         doorOfLock[newLockId] = -1;
         keyCompOfLock[newLockId] = -1;
+        releaseKeyCompAndZ(mLock);
         keyCompOfLock[mLock] = oldC;
-        compFreeCount[targetC]++;
+        keyZOfLock[mLock] = oldZ;
         compFreeCount[oldC]--;
+        if (oldZ >= 0) {
+          compZFree[oldC * K + oldZ]--;
+          usedPerZ[oldZ]++;
+        }
       }
     }
     if (added) continue;
@@ -961,13 +1074,14 @@ function placeDoorsAndKeys(
     if (!added) break;
   }
 
-  // 5. Materialize exact door lockIds & scattered unused cell indices for every key
+  // 5. Materialize exact door lockIds & Z-balanced scattered unused cell indices for every key
   const usedKeyCells = new Uint8Array(total);
   usedKeyCells[startIdx] = 1;
   usedKeyCells[endIdx] = 1;
   const placedKeyX = new Int32Array(lockedCount);
   const placedKeyY = new Int32Array(lockedCount);
   const placedKeyZ = new Int32Array(lockedCount);
+  const placedPerZ = new Int32Array(K);
 
   for (let lid = 0; lid < lockedCount; lid++) {
     const dIdx = doorOfLock[lid];
@@ -983,7 +1097,14 @@ function placeDoorsAndKeys(
     const c = keyCompOfLock[lid];
     const startOff = compOffset[c];
     const len = compOffset[c + 1] - startOff;
-    const sampleLen = Math.min(len, 400);
+    const sampleLen = Math.min(len, 600);
+    let minPlacedZ = 0;
+    if (K > 1) {
+      minPlacedZ = Infinity;
+      for (let z = 0; z < K; z++) {
+        if (placedPerZ[z] < minPlacedZ) minPlacedZ = placedPerZ[z];
+      }
+    }
     let bestIdx = -1;
     let bestScore = -Infinity;
 
@@ -1025,10 +1146,11 @@ function placeDoorsAndKeys(
         ((mask & 8) !== 0 ? 1 : 0) +
         ((mask & 16) !== 0 ? 1 : 0) +
         ((mask & 32) !== 0 ? 1 : 0);
+      const zBalancePenalty = K > 1 ? -(placedPerZ[z] - minPlacedZ) * 45 : 0;
       const deadBonus = deg === 1 ? 7 : deg === 2 ? 2 : 0;
       const doorPenalty = doorIdxAtCell[u] !== -1 ? -6 : 0;
       const distBonus = (distFromStart[u] / maxDistDenom) * 10;
-      const score = minKeyDist * 1.1 + deadBonus + doorPenalty + distBonus + rng() * 2;
+      const score = zBalancePenalty + minKeyDist * 1.1 + deadBonus + doorPenalty + distBonus + rng() * 2;
       if (score > bestScore) {
         bestScore = score;
         bestIdx = u;
@@ -1057,6 +1179,7 @@ function placeDoorsAndKeys(
     placedKeyX[lid] = kc.x;
     placedKeyY[lid] = kc.y;
     placedKeyZ[lid] = kc.z;
+    placedPerZ[kc.z]++;
   }
 
   if (targetLocks > 0 && keys.length < targetLocks) {
