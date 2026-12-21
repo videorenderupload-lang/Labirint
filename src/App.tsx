@@ -11,6 +11,7 @@ import {
   RotateCcw,
   Volume2,
   VolumeX,
+  X,
 } from 'lucide-react';
 import { Maze2DCanvas } from './components/Maze2DCanvas';
 import { InteractionPrompt, Maze3DViewport } from './components/Maze3DViewport';
@@ -18,6 +19,7 @@ import { mazeAudio } from './maze/audio';
 import { generateMaze, getInitialYaw } from './maze/generator';
 import {
   DoorRuntimeState,
+  MAZE_ID_LENGTH,
   MazeConfig,
   MazeData,
   MazeTheme,
@@ -25,7 +27,9 @@ import {
   computeDeadEndLimits,
   computeDefaultLaddersPerFloor,
   coordToWorldCenter,
+  decodeMazeId,
   getLockSpec,
+  normalizeMazeIdInput,
   validateMazeConfig,
 } from './maze/types';
 
@@ -72,6 +76,7 @@ export default function App() {
   const [theme, setTheme] = useState<MazeTheme>('tunnel');
   const [showSolution, setShowSolution] = useState(false);
   const [dockOpen, setDockOpen] = useState(true);
+  const [keysPanelOpen, setKeysPanelOpen] = useState(false);
   const [soundEnabled, setSoundEnabled] = useState(true);
 
   // Dimension form inputs (strings so users can edit freely before generating)
@@ -215,13 +220,17 @@ export default function App() {
     }
   }, [maze.id, notify]);
 
-  // Keyboard shortcut: H toggles bottom control dock
+  // Keyboard shortcuts: H toggles bottom control dock, K toggles collected keys panel
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       const tag = (e.target as HTMLElement | null)?.tagName;
       if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA') return;
       if (e.code === 'KeyH') {
         setDockOpen((prev) => !prev);
+      } else if (e.code === 'KeyK') {
+        setKeysPanelOpen((prev) => !prev);
+      } else if (e.code === 'Escape') {
+        setKeysPanelOpen(false);
       }
     };
     window.addEventListener('keydown', onKey);
@@ -337,9 +346,82 @@ export default function App() {
     notify('Вы вернулись ко входу');
   }, [maze, notify]);
 
+  const applyDecodedId = useCallback(
+    (id: string, cfg: MazeConfig, seed: number) => {
+      const deadLimits = computeDeadEndLimits({
+        M: cfg.M,
+        N: cfg.N,
+        K: cfg.K,
+        M0: cfg.M0,
+        N0: cfg.N0,
+        K0: cfg.K0,
+      });
+      prevDefaultDeadEndRef.current = deadLimits.defaultDeadEndLength;
+      prevDefaultLaddersRef.current = computeDefaultLaddersPerFloor(cfg.M, cfg.N);
+
+      setAutoMinDeadEnd(false);
+      setAutoLadders(false);
+      setInputM(String(cfg.M));
+      setInputN(String(cfg.N));
+      setInputK(String(cfg.K));
+      setInputM0(String(cfg.M0));
+      setInputN0(String(cfg.N0));
+      setInputK0(String(cfg.K0));
+      setInputKeyPercent(String(cfg.keyPercent));
+      setInputMinDeadEnd(String(cfg.minDeadEndLength));
+      setInputLadders(String(cfg.laddersPerFloor));
+      setInputId(id);
+      setLockId(true);
+      setFormError(null);
+
+      let themeSwitched = false;
+      if (cfg.K > 1 && theme === 'hedge') {
+        setTheme('brick');
+        themeSwitched = true;
+      }
+
+      const nextMaze = generateMaze(cfg, seed);
+      const nextPlayer = makeInitialPlayer(nextMaze);
+      playerRef.current = nextPlayer;
+
+      setInputId(nextMaze.id);
+      setMaze(nextMaze);
+      setPlayerHud({ ...nextPlayer });
+      setLayer2D(nextMaze.entrance.z);
+      prevCellRef.current = `${nextMaze.entrance.x},${nextMaze.entrance.y},${nextMaze.entrance.z}`;
+      setDoorStates(makeInitialDoorStates(nextMaze));
+      setCollectedKeys(new Set());
+      setIsVictory(false);
+      setStepCount(0);
+      setPrompt(null);
+
+      if (themeSwitched) {
+        notify('Лабиринт восстановлен по ID (стиль переключён на «Кирпич»).');
+      } else if (nextMaze.warnings.length > 0) {
+        notify(nextMaze.warnings[0]);
+      } else if (!nextMaze.verification.valid) {
+        notify(nextMaze.verification.errors[0] ?? 'Ошибка проверки графа лабиринта.');
+      } else {
+        notify(`Лабиринт восстановлен по ID (${cfg.M}×${cfg.N}×${cfg.K})`);
+      }
+    },
+    [theme, notify],
+  );
+
   const handleGenerate = useCallback(
     (e?: React.FormEvent) => {
       if (e) e.preventDefault();
+
+      let lockedSeed: number | undefined;
+      if (lockId && inputId.trim() !== '') {
+        const decoded = decodeMazeId(inputId);
+        if (!decoded.ok || decoded.seed === undefined) {
+          setFormError(decoded.error ?? 'Неверный формат ID.');
+          return;
+        }
+        lockedSeed = decoded.seed;
+      }
+
       const validation = validateMazeConfig(
         inputM,
         inputN,
@@ -372,8 +454,7 @@ export default function App() {
         notify('Для многоуровневого лабиринта (K > 1) стиль «Кустарник» переключён на «Кирпич».');
       }
 
-      const requestedId = lockId && inputId.trim() !== '' ? inputId.trim() : undefined;
-      const nextMaze = generateMaze(cfg, requestedId);
+      const nextMaze = generateMaze(cfg, lockedSeed);
       const nextPlayer = makeInitialPlayer(nextMaze);
       playerRef.current = nextPlayer;
 
@@ -418,6 +499,26 @@ export default function App() {
     for (const k of maze.keys) ids.add(k.lockId);
     return Array.from(ids).sort((a, b) => a - b);
   }, [maze]);
+
+  const collectedKeyList = useMemo(() => {
+    const doorByLock = new Map<number, string>();
+    for (const d of maze.doors) {
+      if (d.kind === 'locked' && d.lockId !== null) {
+        doorByLock.set(d.lockId, d.id);
+      }
+    }
+    return Array.from(collectedKeys)
+      .sort((a, b) => a - b)
+      .map((lockId) => {
+        const doorId = doorByLock.get(lockId);
+        const used = doorId ? !(doorStates[doorId]?.isLocked ?? true) : false;
+        return {
+          lockId,
+          spec: getLockSpec(lockId, maze.keys.length),
+          used,
+        };
+      });
+  }, [collectedKeys, doorStates, maze.doors, maze.keys.length]);
 
   return (
     <div className="relative w-full h-full overflow-hidden bg-[#0E1116] text-[#F3F5F8]">
@@ -475,23 +576,27 @@ export default function App() {
             type="button"
             onClick={handleCopyId}
             className="flex items-center gap-1 text-[#98A2B3] hover:text-[#F3F5F8] transition-colors cursor-pointer"
-            title="Скопировать ID лабиринта"
+            title="Скопировать полный ID лабиринта (с параметрами генерации)"
             aria-label={`Скопировать ID ${maze.id}`}
           >
             <span>ID:</span>
-            <strong className="font-mono-nums font-medium text-[#E4E7EC]">{maze.id}</strong>
+            <strong className="font-mono-nums font-medium text-[11px] text-[#E4E7EC] tracking-normal">{maze.id}</strong>
             {copiedId ? (
-              <Check className="w-3 h-3 text-emerald-400" aria-hidden="true" />
+              <Check className="w-3 h-3 text-emerald-400 shrink-0" aria-hidden="true" />
             ) : (
-              <Copy className="w-3 h-3 opacity-70" aria-hidden="true" />
+              <Copy className="w-3 h-3 opacity-70 shrink-0" aria-hidden="true" />
             )}
           </button>
-          {totalKeys > 0 && (
+          {totalKeys > 0 && mazeLockIds.length <= 8 && (
             <>
               <span aria-hidden="true" className="text-white/20">·</span>
-              <span className="flex items-center gap-1.5">
-                <KeyRound className="w-3.5 h-3.5 text-[#E5A93C]" aria-hidden="true" />
-                {mazeLockIds.length <= 8 && mazeLockIds.map((id) => {
+              <button
+                type="button"
+                onClick={() => setKeysPanelOpen((v) => !v)}
+                className="flex items-center gap-1.5 hover:opacity-90 transition-opacity cursor-pointer"
+                title="Открыть список собранных ключей (K)"
+              >
+                {mazeLockIds.map((id) => {
                   const spec = getLockSpec(id, maze.keys.length);
                   const has = collectedKeys.has(id);
                   return (
@@ -507,16 +612,33 @@ export default function App() {
                     </span>
                   );
                 })}
-                <span className="tabular-nums text-[#98A2B3]">
-                  {mazeLockIds.length > 8 ? `Ключи: ${collectedKeys.size}/${mazeLockIds.length}` : `${collectedKeys.size}/${mazeLockIds.length}`}
-                </span>
-              </span>
+              </button>
             </>
           )}
         </div>
 
-        {/* Zone 3: 2D/3D switcher + sound toggle */}
+        {/* Zone 3: Keys inventory button + 2D/3D switcher + sound toggle */}
         <div className="flex items-center gap-2 shrink-0">
+          {totalKeys > 0 && (
+            <button
+              type="button"
+              onClick={() => setKeysPanelOpen((v) => !v)}
+              aria-expanded={keysPanelOpen}
+              className={`flex items-center gap-1.5 px-2.5 py-1 rounded-md border text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                keysPanelOpen
+                  ? 'bg-[#E5A93C]/20 border-[#E5A93C]/50 text-[#F6D07C]'
+                  : 'bg-white/[0.06] border-white/10 text-[#C6CEDB] hover:text-white hover:bg-white/10'
+              }`}
+              title="Список собранных ключей (K)"
+              aria-label={`Собранные ключи: ${collectedKeys.size} из ${mazeLockIds.length}`}
+            >
+              <KeyRound className="w-3.5 h-3.5 text-[#E5A93C]" aria-hidden="true" />
+              <span className="font-mono-nums">
+                {collectedKeys.size}/{mazeLockIds.length}
+              </span>
+            </button>
+          )}
+
           <div className="flex items-center p-0.5 bg-white/[0.06] rounded-md border border-white/10" role="group" aria-label="Режим отображения">
             <button
               type="button"
@@ -557,6 +679,78 @@ export default function App() {
           </button>
         </div>
       </header>
+
+      {/* Collapsible Collected Keys List Panel */}
+      {keysPanelOpen && totalKeys > 0 && (
+        <aside
+          aria-label="Собранные ключи"
+          className="fixed top-15 right-4 sm:right-6 z-20 w-68 rounded-xl bg-[#12161E]/95 border border-white/12 shadow-2xl overflow-hidden flex flex-col max-h-[min(360px,55vh)]"
+        >
+          <div className="flex items-center justify-between gap-2 px-3.5 py-2.5 border-b border-white/10">
+            <div className="flex items-center gap-2 text-xs font-medium text-[#F3F5F8]">
+              <KeyRound className="w-3.5 h-3.5 text-[#E5A93C]" aria-hidden="true" />
+              <span>Собранные ключи</span>
+            </div>
+            <div className="flex items-center gap-2">
+              <span className="text-[11px] font-mono-nums text-[#98A2B3]">
+                {collectedKeyList.length}/{mazeLockIds.length}
+              </span>
+              <button
+                type="button"
+                onClick={() => setKeysPanelOpen(false)}
+                className="p-0.5 rounded text-[#98A2B3] hover:text-white hover:bg-white/10 transition-colors cursor-pointer"
+                aria-label="Закрыть список ключей"
+              >
+                <X className="w-3.5 h-3.5" aria-hidden="true" />
+              </button>
+            </div>
+          </div>
+
+          <div className="overflow-y-auto px-2 py-2">
+            {collectedKeyList.length === 0 ? (
+              <p className="px-2 py-4 text-center text-xs text-[#8B95A7]">
+                Пока нет собранных ключей
+              </p>
+            ) : (
+              <ul className="divide-y divide-white/[0.06]">
+                {collectedKeyList.map(({ lockId, spec, used }) => (
+                  <li
+                    key={lockId}
+                    className="flex items-center justify-between gap-2 px-2 py-1.5 text-xs"
+                  >
+                    <div className="flex items-center gap-2 min-w-0">
+                      <span
+                        className="inline-flex items-center justify-center min-w-[1.9rem] h-5 px-1.5 rounded font-mono-nums text-[10px] font-semibold border shrink-0"
+                        style={{
+                          color: spec.hex,
+                          borderColor: `${spec.hex}66`,
+                          backgroundColor: `${spec.hex}18`,
+                        }}
+                      >
+                        {spec.code}
+                      </span>
+                      <span className="text-[#E4E7EC] truncate">{spec.label}</span>
+                    </div>
+                    <span
+                      className={`text-[10px] whitespace-nowrap shrink-0 ${
+                        used ? 'text-emerald-400/90' : 'text-[#8B95A7]'
+                      }`}
+                    >
+                      {used ? 'Использован' : 'В наличии'}
+                    </span>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
+
+          {collectedKeyList.length < mazeLockIds.length && (
+            <div className="px-3.5 py-2 border-t border-white/[0.08] text-[11px] text-[#8B95A7] tabular-nums">
+              Осталось найти: {mazeLockIds.length - collectedKeyList.length}
+            </div>
+          )}
+        </aside>
+      )}
 
       {/* Center subtle crosshair & contextual interaction hint in 3D mode */}
       {viewMode === '3d' && !isVictory && (
@@ -601,7 +795,7 @@ export default function App() {
       {/* Victory Overlay */}
       {isVictory && (
         <div className="fixed inset-0 z-30 flex items-center justify-center bg-black/55 p-4">
-          <div className="w-full max-w-sm rounded-xl bg-[#161B22] border border-white/15 p-6 text-center shadow-2xl">
+          <div className="w-full max-w-md rounded-xl bg-[#161B22] border border-white/15 p-6 text-center shadow-2xl">
             <h2 className="text-xl font-semibold text-[#F3F5F8] tracking-tight">
               Выход найден
             </h2>
@@ -626,13 +820,13 @@ export default function App() {
               )}
             </div>
             <div className="mt-3 flex items-center justify-center gap-2 text-xs text-[#98A2B3]">
-              <span>ID лабиринта:</span>
-              <strong className="font-mono-nums text-[#F3F5F8] tracking-wide">{maze.id}</strong>
+              <span className="whitespace-nowrap">ID:</span>
+              <strong className="font-mono-nums text-[11px] text-[#F3F5F8] tracking-wide select-all">{maze.id}</strong>
               <button
                 type="button"
                 onClick={handleCopyId}
-                className="p-1 rounded hover:bg-white/10 text-[#C6CEDB] hover:text-white transition-colors cursor-pointer"
-                title="Скопировать ID"
+                className="p-1 rounded hover:bg-white/10 text-[#C6CEDB] hover:text-white transition-colors cursor-pointer shrink-0"
+                title="Скопировать полный ID"
                 aria-label="Скопировать ID лабиринта"
               >
                 {copiedId ? (
@@ -825,28 +1019,53 @@ export default function App() {
                   </label>
                 )}
 
-                {/* Reproducible maze ID input + lock + copy */}
+                {/* Reproducible full maze ID input + lock + copy */}
                 <div className="flex items-center gap-1.5">
                   <label className="flex items-center gap-1.5">
                     <span className="text-[#98A2B3] whitespace-nowrap">ID</span>
                     <input
                       type="text"
-                      maxLength={24}
+                      maxLength={36}
                       value={inputId}
                       onChange={(e) => {
                         const v = e.target.value;
                         setInputId(v);
-                        setLockId(v.trim() !== '');
+                        const cleaned = normalizeMazeIdInput(v);
+                        setLockId(cleaned !== '');
+                        if (cleaned.length === MAZE_ID_LENGTH) {
+                          const decoded = decodeMazeId(v);
+                          if (decoded.ok && decoded.id && decoded.config && decoded.seed !== undefined) {
+                            applyDecodedId(decoded.id, decoded.config, decoded.seed);
+                          } else {
+                            setFormError(decoded.error ?? 'Неверный формат ID.');
+                          }
+                        } else {
+                          setFormError(null);
+                        }
+                      }}
+                      onPaste={(e) => {
+                        const pasted = e.clipboardData.getData('text');
+                        if (!pasted.trim()) return;
+                        const decoded = decodeMazeId(pasted);
+                        if (decoded.ok && decoded.id && decoded.config && decoded.seed !== undefined) {
+                          e.preventDefault();
+                          applyDecodedId(decoded.id, decoded.config, decoded.seed);
+                        } else {
+                          e.preventDefault();
+                          setInputId(pasted.trim());
+                          setLockId(true);
+                          setFormError(decoded.error ?? 'Неверный формат ID.');
+                        }
                       }}
                       placeholder="Авто"
                       spellCheck={false}
-                      className="w-24 px-1.5 py-1 text-center rounded bg-white/[0.06] border border-white/12 text-xs font-mono-nums uppercase text-white tracking-wide"
-                      title="ID лабиринта (короткий код или число). При вводе фиксация включается автоматически."
+                      className="w-56 px-2 py-1 text-center rounded bg-white/[0.06] border border-white/12 text-[11px] font-mono-nums uppercase text-white tracking-wide"
+                      title={`Полный ID лабиринта (${MAZE_ID_LENGTH} символов): включает все параметры генерации и seed. При вставке поля восстанавливаются и лабиринт перестраивается автоматически.`}
                     />
                   </label>
                   <label
                     className="flex items-center gap-1 text-[11px] text-[#98A2B3] hover:text-[#E4E7EC] cursor-pointer select-none whitespace-nowrap"
-                    title="Если включено, повторная генерация использует указанный ID"
+                    title="Если включено, повторная генерация сохраняет seed из указанного ID"
                   >
                     <input
                       type="checkbox"
@@ -860,7 +1079,7 @@ export default function App() {
                     type="button"
                     onClick={handleCopyId}
                     className="p-1 rounded bg-white/[0.05] border border-white/10 text-[#C6CEDB] hover:text-white hover:bg-white/10 transition-colors cursor-pointer"
-                    title="Скопировать ID лабиринта"
+                    title="Скопировать полный ID лабиринта"
                     aria-label="Скопировать ID лабиринта"
                   >
                     {copiedId ? (

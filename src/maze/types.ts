@@ -245,7 +245,13 @@ export function indexToCoord(idx: number, M: number, N: number): CellCoord {
   return { x, y, z };
 }
 
+export const MAZE_ID_VERSION = 1;
+export const MAZE_ID_LENGTH = 23;
 const MAZE_ID_ALPHABET = '23456789ABCDEFGHJKLMNPQRSTUVWXYZ';
+const MAZE_ID_CHAR_MAP: Record<string, number> = Object.create(null);
+for (let i = 0; i < MAZE_ID_ALPHABET.length; i++) {
+  MAZE_ID_CHAR_MAP[MAZE_ID_ALPHABET[i]] = i;
+}
 
 function fmix32(h: number): number {
   let x = h >>> 0;
@@ -257,59 +263,179 @@ function fmix32(h: number): number {
   return x >>> 0;
 }
 
-function hashStringToSeed(str: string): number {
-  let h = 0x811c9dc5;
-  for (let i = 0; i < str.length; i++) {
-    h ^= str.charCodeAt(i);
-    h = Math.imul(h, 0x01000193) >>> 0;
+function crc8Bits(bits: Uint8Array, bitLen: number): number {
+  let crc = 0x5a;
+  for (let offset = 0; offset < bitLen; offset += 8) {
+    let byte = 0;
+    for (let b = 0; b < 8; b++) {
+      byte = (byte << 1) | (offset + b < bitLen ? bits[offset + b] : 0);
+    }
+    crc ^= byte;
+    for (let i = 0; i < 8; i++) {
+      crc = (crc & 0x80) !== 0 ? ((crc << 1) ^ 0x07) & 0xff : (crc << 1) & 0xff;
+    }
   }
-  return fmix32(h);
+  return crc & 0xff;
 }
 
-/** Generates a short 8-character unambiguous uppercase alphanumeric maze ID. */
-export function generateRandomMazeId(): string {
-  let out = '';
+/** Generates a random 32-bit unsigned seed for a new maze. */
+export function generateRandomSeed(): number {
   if (typeof globalThis !== 'undefined' && globalThis.crypto?.getRandomValues) {
-    const buf = new Uint8Array(8);
+    const buf = new Uint32Array(1);
     globalThis.crypto.getRandomValues(buf);
-    for (let i = 0; i < 8; i++) {
-      out += MAZE_ID_ALPHABET[buf[i] & 31];
-    }
-    return out;
+    return buf[0] >>> 0;
   }
-  for (let i = 0; i < 8; i++) {
-    out += MAZE_ID_ALPHABET[Math.floor(Math.random() * 32)];
+  return ((Date.now() ^ Math.floor(Math.random() * 0xffffffff)) >>> 0);
+}
+
+/**
+ * Encodes all generation parameters + uint32 seed into a strict 23-char Base32 ID (115 bits):
+ * ver(4) | M-1(8) | N-1(8) | K-1(6) | M0-1(8) | N0-1(8) | K0-1(6) |
+ * keyPercent(7) | laddersPerFloor-1(6) | minDeadEndLength(14) | seed(32) | crc8(8)
+ */
+export function encodeMazeId(config: MazeConfig, seed: number): string {
+  const bits = new Uint8Array(MAZE_ID_LENGTH * 5); // 115 bits exact
+  let pos = 0;
+  const write = (val: number, count: number): void => {
+    const v = val >>> 0;
+    for (let i = count - 1; i >= 0; i--) {
+      bits[pos++] = (v >>> i) & 1;
+    }
+  };
+
+  write(MAZE_ID_VERSION, 4);
+  write(Math.max(1, Math.min(256, config.M)) - 1, 8);
+  write(Math.max(1, Math.min(256, config.N)) - 1, 8);
+  write(Math.max(1, Math.min(64, config.K)) - 1, 6);
+  write(Math.max(1, Math.min(256, config.M0)) - 1, 8);
+  write(Math.max(1, Math.min(256, config.N0)) - 1, 8);
+  write(Math.max(1, Math.min(64, config.K0)) - 1, 6);
+  write(Math.max(0, Math.min(100, config.keyPercent)), 7);
+  write(Math.max(1, Math.min(64, config.laddersPerFloor)) - 1, 6);
+  write(Math.max(0, Math.min(16383, config.minDeadEndLength)), 14);
+  write(seed >>> 0, 32);
+  write(crc8Bits(bits, 107), 8);
+
+  let out = '';
+  for (let i = 0; i < MAZE_ID_LENGTH; i++) {
+    let idx = 0;
+    const base = i * 5;
+    for (let b = 0; b < 5; b++) {
+      idx = (idx << 1) | bits[base + b];
+    }
+    out += MAZE_ID_ALPHABET[idx];
   }
   return out;
 }
 
+export interface DecodeMazeIdResult {
+  ok: boolean;
+  id?: string;
+  config?: MazeConfig;
+  seed?: number;
+  error?: string;
+}
+
+/** Normalizes user-pasted ID string (removes spaces/hyphens and uppercases). */
+export function normalizeMazeIdInput(raw: string): string {
+  return raw.replace(/[\s-]+/g, '').toUpperCase();
+}
+
 /**
- * Normalizes a user-provided ID (integer number, decimal string, or alphanumeric string)
- * into a canonical display ID and deterministic 32-bit unsigned root seed.
+ * Strictly decodes a 23-char versioned full maze ID into config + uint32 seed.
+ * Legacy short IDs and bare numbers are rejected.
  */
-export function parseMazeId(raw?: string | number | null): { id: string; seed: number } {
-  if (typeof raw === 'number') {
-    if (Number.isFinite(raw)) {
-      const seed = raw >>> 0;
-      return { id: String(seed), seed };
+export function decodeMazeId(raw: string): DecodeMazeIdResult {
+  const cleaned = normalizeMazeIdInput(raw);
+  if (cleaned.length !== MAZE_ID_LENGTH) {
+    return {
+      ok: false,
+      error: `Ожидается полный ID из ${MAZE_ID_LENGTH} символов (короткие ID и числа не поддерживаются).`,
+    };
+  }
+
+  const bits = new Uint8Array(MAZE_ID_LENGTH * 5);
+  for (let i = 0; i < MAZE_ID_LENGTH; i++) {
+    const val = MAZE_ID_CHAR_MAP[cleaned[i]];
+    if (val === undefined) {
+      return {
+        ok: false,
+        error: `Недопустимый символ «${cleaned[i]}» в ID лабиринта.`,
+      };
     }
-    const id = generateRandomMazeId();
-    return { id, seed: hashStringToSeed(id) };
-  }
-  const trimmed = (raw ?? '').trim();
-  if (trimmed === '') {
-    const id = generateRandomMazeId();
-    return { id, seed: hashStringToSeed(id) };
-  }
-  if (/^\d+$/.test(trimmed) && trimmed.length <= 10) {
-    const val = Number.parseInt(trimmed, 10);
-    if (Number.isSafeInteger(val) && val <= 0xffffffff) {
-      const seed = val >>> 0;
-      return { id: String(seed), seed };
+    const base = i * 5;
+    for (let b = 4; b >= 0; b--) {
+      bits[base + (4 - b)] = (val >>> b) & 1;
     }
   }
-  const id = trimmed.toUpperCase();
-  return { id, seed: hashStringToSeed(id) };
+
+  let pos = 0;
+  const read = (count: number): number => {
+    let v = 0;
+    for (let i = 0; i < count; i++) {
+      v = v * 2 + bits[pos++];
+    }
+    return v >>> 0;
+  };
+
+  const version = read(4);
+  if (version !== MAZE_ID_VERSION) {
+    return {
+      ok: false,
+      error: `Неподдерживаемая версия ID (${version}). Ожидается версия ${MAZE_ID_VERSION}.`,
+    };
+  }
+
+  const M = read(8) + 1;
+  const N = read(8) + 1;
+  const K = read(6) + 1;
+  const M0 = read(8) + 1;
+  const N0 = read(8) + 1;
+  const K0 = read(6) + 1;
+  const keyPercent = read(7);
+  const laddersPerFloor = read(6) + 1;
+  const minDeadEndLength = read(14);
+  const seed = read(32);
+  const storedCrc = read(8);
+  const actualCrc = crc8Bits(bits, 107);
+
+  if (storedCrc !== actualCrc) {
+    return {
+      ok: false,
+      error: 'Контрольная сумма ID не совпадает — проверьте, нет ли опечатки.',
+    };
+  }
+
+  const validation = validateMazeConfig(
+    String(M),
+    String(N),
+    String(K),
+    String(M0),
+    String(N0),
+    String(K0),
+    String(keyPercent),
+    String(minDeadEndLength),
+    String(laddersPerFloor),
+  );
+  if (!validation.ok || !validation.config) {
+    return {
+      ok: false,
+      error: validation.error ?? 'Параметры внутри ID недопустимы.',
+    };
+  }
+  if (M0 > M || N0 > N || K0 > K) {
+    return {
+      ok: false,
+      error: 'Параметры залов внутри ID превышают размеры лабиринта.',
+    };
+  }
+
+  return {
+    ok: true,
+    id: cleaned,
+    config: validation.config,
+    seed,
+  };
 }
 
 /** Derives an uncorrelated 32-bit PRNG seed for a specific generation stage from rootSeed. */

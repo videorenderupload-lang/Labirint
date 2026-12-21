@@ -11,8 +11,9 @@ import {
   RoomData,
   cellIndex,
   deriveStageSeed,
+  encodeMazeId,
+  generateRandomSeed,
   indexToCoord,
-  parseMazeId,
 } from './types';
 import { analyzeDeadEnds, findBridgeEdges, verifyMaze } from './verifier';
 
@@ -406,8 +407,7 @@ function connectLayersWithLadders(
   let hasProtectedWing = false;
   if (K > 1 && targetPerGap >= 2 && MN >= 16 && endIdx >= (K - 1) * MN) {
     const topBase = (K - 1) * MN;
-    const minWing = Math.max(2, Math.min(4, Math.floor(MN * 0.05)));
-    const maxWing = Math.max(minWing + 2, Math.min(28, Math.floor(MN * 0.25)));
+    const maxWing = Math.max(4, Math.floor(MN * 0.48));
     const endLocal = endIdx - topBase;
 
     const getTopNeighbors = (lu: number): number[] => {
@@ -423,8 +423,14 @@ function connectLayersWithLadders(
       return out;
     };
 
+    const canIncludeInTopWing = (lu: number): boolean => {
+      const u = topBase + lu;
+      // Reject cells that already connect vertically downward (ladders or multi-floor rooms)
+      return (passages[u] & 32) === 0;
+    };
+
     const collectExitWing = (): Uint8Array | null => {
-      if ((passages[endIdx] & 32) !== 0 || roomMap[endIdx] !== -1) return null;
+      if (!canIncludeInTopWing(endLocal)) return null;
       const endNbrs = getTopNeighbors(endLocal);
 
       if (endNbrs.length === 1) {
@@ -436,7 +442,7 @@ function connectLayersWithLadders(
           const nexts = getTopNeighbors(cur).filter((lv) => wing[lv] === 0);
           if (nexts.length !== 1) break;
           const nxt = nexts[0];
-          if ((passages[topBase + nxt] & 32) !== 0 || roomMap[topBase + nxt] !== -1) break;
+          if (!canIncludeInTopWing(nxt) || roomMap[topBase + nxt] !== -1) break;
           wing[nxt] = 1;
           count++;
           cur = nxt;
@@ -452,25 +458,25 @@ function connectLayersWithLadders(
         return exits === 1 && MN - count >= targetPerGap + 2 ? wing : null;
       }
 
-      if (endNbrs.length === 2) {
-        // Pick the smaller side subtree attached to endIdx (leaving the other neighbor as the single exit bridge)
+      if (endNbrs.length >= 2 && roomMap[endIdx] === -1) {
+        // Pick the smallest single-exit subtree attached to endIdx (leaving exactly 1 exit bridge edge)
         let bestWing: Uint8Array | null = null;
         let bestCount = Infinity;
-        for (let side = 0; side < 2; side++) {
+        for (let side = 0; side < endNbrs.length; side++) {
           const seed = endNbrs[side];
           const wing = new Uint8Array(MN);
           wing[endLocal] = 1;
           wing[seed] = 1;
           const q = [seed];
           let count = 2;
-          let ok = (passages[topBase + seed] & 32) === 0 && roomMap[topBase + seed] === -1;
+          let ok = canIncludeInTopWing(seed);
           for (let h = 0; h < q.length && ok && count <= maxWing; h++) {
             const lu = q[h];
             const nbrs = getTopNeighbors(lu);
             for (let i = 0; i < nbrs.length; i++) {
               const lv = nbrs[i];
               if (wing[lv] !== 0) continue;
-              if ((passages[topBase + lv] & 32) !== 0 || roomMap[topBase + lv] !== -1) {
+              if (!canIncludeInTopWing(lv)) {
                 ok = false;
                 break;
               }
@@ -485,14 +491,20 @@ function connectLayersWithLadders(
           }
           if (!ok || MN - count < targetPerGap + 2) continue;
           let exits = 0;
+          let exitInsideRoom = false;
           for (let lu = 0; lu < MN; lu++) {
             if (wing[lu] === 0) continue;
+            const r1 = roomMap[topBase + lu];
             const nbrs = getTopNeighbors(lu);
             for (let i = 0; i < nbrs.length; i++) {
-              if (wing[nbrs[i]] === 0) exits++;
+              const lv = nbrs[i];
+              if (wing[lv] === 0) {
+                exits++;
+                if (r1 !== -1 && r1 === roomMap[topBase + lv]) exitInsideRoom = true;
+              }
             }
           }
-          if (exits === 1 && count < bestCount) {
+          if (exits === 1 && !exitInsideRoom && count < bestCount) {
             bestCount = count;
             bestWing = wing;
           }
@@ -579,6 +591,79 @@ function connectLayersWithLadders(
       placedZ.push(z);
       gapX.push(bestX);
       gapY.push(bestY);
+    }
+  }
+
+  // Fallback guarantee for multi-floor mazes with multiple ladders per gap:
+  // when multi-floor rooms blocked forming a ladder-free exit wing, close redundant
+  // cycle edges touching `endIdx` (only if the remaining graph stays 100% connected)
+  // so `endIdx` always sits behind a single non-bypassable bridge doorway.
+  if (!hasProtectedWing && targetPerGap >= 2 && roomMap[endIdx] === -1 && (passages[endIdx] & 48) === 0) {
+    const endX = endIdx % M;
+    const endY = Math.floor(endIdx / M) % N;
+    const endZ = Math.floor(endIdx / MN);
+    const getOpenNbrs = (u: number): Array<{ v: number; bit: number; opp: number }> => {
+      const mk = passages[u];
+      const uz = Math.floor(u / MN);
+      const urem = u - uz * MN;
+      const uy = Math.floor(urem / M);
+      const ux = urem - uy * M;
+      const out: Array<{ v: number; bit: number; opp: number }> = [];
+      if ((mk & 1) !== 0 && ux + 1 < M) out.push({ v: u + 1, bit: 1, opp: 2 });
+      if ((mk & 2) !== 0 && ux > 0) out.push({ v: u - 1, bit: 2, opp: 1 });
+      if ((mk & 4) !== 0 && uy + 1 < N) out.push({ v: u + M, bit: 4, opp: 8 });
+      if ((mk & 8) !== 0 && uy > 0) out.push({ v: u - M, bit: 8, opp: 4 });
+      return out;
+    };
+
+    const endEdges = getOpenNbrs(endIdx);
+    if (endEdges.length >= 2) {
+      // Quick connectivity check from `from` to `target` without stepping through `endIdx`
+      const bfsVis = new Int32Array(total);
+      const bfsQ = new Int32Array(total);
+      let stamp = 0;
+      const reachableWithoutEnd = (from: number, target: number): boolean => {
+        stamp++;
+        bfsVis[from] = stamp;
+        bfsVis[endIdx] = stamp;
+        let qh = 0;
+        let qt = 0;
+        bfsQ[qt++] = from;
+        while (qh < qt) {
+          const u = bfsQ[qh++];
+          if (u === target) return true;
+          const mk = passages[u];
+          const uz = Math.floor(u / MN);
+          const urem = u - uz * MN;
+          const uy = Math.floor(urem / M);
+          const ux = urem - uy * M;
+          if ((mk & 1) !== 0 && ux + 1 < M && bfsVis[u + 1] !== stamp) { bfsVis[u + 1] = stamp; bfsQ[qt++] = u + 1; }
+          if ((mk & 2) !== 0 && ux > 0 && bfsVis[u - 1] !== stamp) { bfsVis[u - 1] = stamp; bfsQ[qt++] = u - 1; }
+          if ((mk & 4) !== 0 && uy + 1 < N && bfsVis[u + M] !== stamp) { bfsVis[u + M] = stamp; bfsQ[qt++] = u + M; }
+          if ((mk & 8) !== 0 && uy > 0 && bfsVis[u - M] !== stamp) { bfsVis[u - M] = stamp; bfsQ[qt++] = u - M; }
+          if ((mk & 16) !== 0 && uz + 1 < K && bfsVis[u + MN] !== stamp) { bfsVis[u + MN] = stamp; bfsQ[qt++] = u + MN; }
+          if ((mk & 32) !== 0 && uz > 0 && bfsVis[u - MN] !== stamp) { bfsVis[u - MN] = stamp; bfsQ[qt++] = u - MN; }
+        }
+        return false;
+      };
+
+      // Keep the highest-degree neighbor as the exit doorway (reduces chance of creating a short dead end on the cut side)
+      const ranked = endEdges.slice().sort((a, b) => popcount6(passages[a.v]) - popcount6(passages[b.v]));
+      const keep = ranked[ranked.length - 1];
+      let cutAny = false;
+      for (let i = 0; i < ranked.length - 1; i++) {
+        const edge = ranked[i];
+        if (edge.v === startIdx) continue;
+        if (roomMap[edge.v] !== -1 && roomMap[edge.v] === roomMap[endIdx]) continue;
+        if (reachableWithoutEnd(edge.v, keep.v)) {
+          closeDirEdge(passages, endIdx, edge.v, edge.bit, edge.opp);
+          cutAny = true;
+        }
+      }
+      if (cutAny && endX >= 0 && endY >= 0 && endZ >= 0) {
+        protectedExitWing[endIdx] = 1;
+        hasProtectedWing = true;
+      }
     }
   }
 
@@ -1302,6 +1387,7 @@ function placeDoorsAndKeys(
 
   // Collect bridge edges along the entrance -> exit path (ordered shallowest -> deepest)
   const pathBridgeCandidates: string[] = [];
+  const pathStartAdjacentFallback: string[] = [];
   if (distFromStart[endIdx] !== -1) {
     let cur = endIdx;
     while (cur !== startIdx && cur !== -1) {
@@ -1318,13 +1404,21 @@ function placeDoorsAndKeys(
         const ek = `${lx},${ly},${lz},${axis}`;
         const r1 = roomMap[prev];
         const r2 = roomMap[cur];
-        if (bridgeSet.has(ek) && !(r1 !== -1 && r1 === r2) && prev !== startIdx && cur !== startIdx) {
-          pathBridgeCandidates.push(ek);
+        if (bridgeSet.has(ek) && !(r1 !== -1 && r1 === r2)) {
+          if (prev !== startIdx && cur !== startIdx) {
+            pathBridgeCandidates.push(ek);
+          } else {
+            pathStartAdjacentFallback.push(ek);
+          }
         }
       }
       cur = prev;
     }
     pathBridgeCandidates.reverse();
+    pathStartAdjacentFallback.reverse();
+  }
+  if (config.keyPercent > 0 && pathBridgeCandidates.length === 0 && pathStartAdjacentFallback.length > 0) {
+    pathBridgeCandidates.push(...pathStartAdjacentFallback);
   }
 
   // Place non-bypassable bridge doors
@@ -1362,6 +1456,7 @@ function placeDoorsAndKeys(
   );
   const earlyPathEdges = new Set<string>();
 
+  let deepestPathBridgeEdge: string | null = null;
   if (pathBridgeCandidates.length > 0) {
     const farPathBridges: string[] = [];
     for (let i = 0; i < pathBridgeCandidates.length; i++) {
@@ -1377,10 +1472,16 @@ function placeDoorsAndKeys(
     }
     const pathPool = farPathBridges.length > 0 ? farPathBridges : pathBridgeCandidates;
     if (farPathBridges.length === 0) earlyPathEdges.clear();
+    deepestPathBridgeEdge = pathPool[pathPool.length - 1];
 
     const desiredPathDoors = config.keyPercent > 0
       ? Math.min(pathPool.length, Math.max(1, Math.min(targetDoors, Math.ceil(targetDoors * 0.5))))
       : Math.min(pathPool.length, Math.max(1, Math.ceil(targetDoors * 0.25)));
+    if (config.keyPercent > 0) {
+      // Always secure the deepest bridge along entrance -> exit first so the maximum
+      // possible portion of the maze lies on the lockable entrance side of the exit gate.
+      tryAddDoor(deepestPathBridgeEdge, false);
+    }
     for (let k = 0; k < desiredPathDoors && doors.length < targetDoors; k++) {
       const idx = Math.min(
         pathPool.length - 1,
@@ -1396,14 +1497,61 @@ function placeDoorsAndKeys(
       if (doors.length === 0 && pathPool !== pathBridgeCandidates) {
         earlyPathEdges.clear();
         for (let i = pathBridgeCandidates.length - 1; i >= 0; i--) {
-          if (tryAddDoor(pathBridgeCandidates[i], false)) break;
+          if (tryAddDoor(pathBridgeCandidates[i], false)) {
+            deepestPathBridgeEdge = pathBridgeCandidates[i];
+            break;
+          }
         }
       }
     }
   }
 
+  // When keyPercent > 0, compute which cells lie on the entrance side of the deepest path
+  // bridge door. Side doors behind that gate (on the exit side) can never hold mandatory keys.
+  let entranceSideMask: Uint8Array | null = null;
+  if (config.keyPercent > 0 && deepestPathBridgeEdge !== null && doorByEdge[deepestPathBridgeEdge]) {
+    const info = getEdgeDoorInfo(deepestPathBridgeEdge);
+    const bi1 = cellIndex(info.x, info.y, info.z, M, N);
+    const bi2 = info.axis === 'x' ? bi1 + 1 : bi1 + M;
+    const bBit1 = info.axis === 'x' ? 1 : 4;
+    const bBit2 = info.axis === 'x' ? 2 : 8;
+    const mask = new Uint8Array(total);
+    const bfsQ = new Int32Array(total);
+    let qh = 0;
+    let qt = 0;
+    mask[startIdx] = 1;
+    bfsQ[qt++] = startIdx;
+    while (qh < qt) {
+      const u = bfsQ[qh++];
+      const z = Math.floor(u / MN);
+      const rem = u - z * MN;
+      const y = Math.floor(rem / M);
+      const x = rem - y * M;
+      const mk = passages[u];
+      const tryPush = (v: number, bit: number) => {
+        if (mask[v] !== 0) return;
+        if ((u === bi1 && v === bi2 && bit === bBit1) || (u === bi2 && v === bi1 && bit === bBit2)) return;
+        mask[v] = 1;
+        bfsQ[qt++] = v;
+      };
+      if ((mk & 1) !== 0 && x + 1 < M) tryPush(u + 1, 1);
+      if ((mk & 2) !== 0 && x > 0) tryPush(u - 1, 2);
+      if ((mk & 4) !== 0 && y + 1 < N) tryPush(u + M, 4);
+      if ((mk & 8) !== 0 && y > 0) tryPush(u - M, 8);
+      if ((mk & 16) !== 0 && z + 1 < K) tryPush(u + MN, 16);
+      if ((mk & 32) !== 0 && z > 0) tryPush(u - MN, 32);
+    }
+    if (mask[endIdx] === 0) {
+      entranceSideMask = mask;
+    }
+  }
+
   // Round-robin across Z levels so every level receives its fair share of doors
-  const addRoundRobinDoors = (requireRoomBoundary: boolean, maxAttempts: number) => {
+  const addRoundRobinDoors = (
+    requireRoomBoundary: boolean,
+    maxAttempts: number,
+    restrictToEntranceSide: boolean,
+  ) => {
     const cursors = new Int32Array(K);
     const activeZ: number[] = [];
     for (let z = 0; z < K; z++) {
@@ -1421,6 +1569,11 @@ function placeDoorsAndKeys(
           const ek = bucket[cur++];
           attempts++;
           if (earlyPathEdges.has(ek)) continue;
+          if (restrictToEntranceSide && entranceSideMask !== null) {
+            const info = getEdgeDoorInfo(ek);
+            const i1 = cellIndex(info.x, info.y, info.z, M, N);
+            if (entranceSideMask[i1] === 0) continue;
+          }
           if (tryAddDoor(ek, requireRoomBoundary)) {
             madeProgress = true;
             break;
@@ -1434,11 +1587,17 @@ function placeDoorsAndKeys(
 
   const maxScan = Math.min(totalBridgeCandidates, targetDoors * 18 + 120);
 
-  // Pass 1: room-boundary bridge doorways balanced across all levels
-  addRoundRobinDoors(true, maxScan);
+  // Pass 1: room-boundary bridge doorways balanced across all levels (entrance side first when keys enabled)
+  addRoundRobinDoors(true, maxScan, true);
 
-  // Pass 2: remaining corridor bridge doors balanced across all levels
-  addRoundRobinDoors(false, maxScan * 2);
+  // Pass 2: remaining corridor bridge doors balanced across all levels (entrance side first when keys enabled)
+  addRoundRobinDoors(false, maxScan * 2, true);
+
+  // Pass 3: only when no keys are requested, allow exit-side decorative doors
+  if (config.keyPercent <= 0) {
+    addRoundRobinDoors(true, maxScan, false);
+    addRoundRobinDoors(false, maxScan * 2, false);
+  }
 
   // 2. Compute exact target number of locked doors from user-configured percentage
   const targetLocks = config.keyPercent <= 0
@@ -2088,8 +2247,7 @@ function placeDoorsAndKeys(
     const newLockId = lockedCount;
     doorLockId[dIdx] = newLockId;
     doorOfLock[newLockId] = dIdx;
-    const tryLimit = Math.min(ranked.length, 16);
-    for (let i = 0; i < tryLimit; i++) {
+    for (let i = 0; i < ranked.length; i++) {
       const c = ranked[i];
       const cell = pickKeyCellInComp(c, dIdx, lockedCount, -1);
       if (cell === -1) continue;
@@ -2156,7 +2314,7 @@ function placeDoorsAndKeys(
     }
     wrapCandidates.sort((a, b) => b.score - a.score);
 
-    for (let wi = 0; wi < Math.min(wrapCandidates.length, 10); wi++) {
+    for (let wi = 0; wi < wrapCandidates.length; wi++) {
       const sDoor = wrapCandidates[wi].dIdx;
       const ranked = getRankedReachableComps(sDoor, lockedCount, true, -1);
       if (ranked.length === 0) continue;
@@ -2164,8 +2322,7 @@ function placeDoorsAndKeys(
       const newLockId = lockedCount;
       doorLockId[sDoor] = newLockId;
       doorOfLock[newLockId] = sDoor;
-      const tryLimit = Math.min(ranked.length, 16);
-      for (let ci = 0; ci < tryLimit; ci++) {
+      for (let ci = 0; ci < ranked.length; ci++) {
         const c = ranked[ci];
         const cell = pickKeyCellInComp(c, sDoor, lockedCount, -1);
         if (cell === -1) continue;
@@ -2185,27 +2342,8 @@ function placeDoorsAndKeys(
     if (added) continue;
 
     // 2b. Tuck an existing mandatory key inside an unlocked side branch, then lock that side door!
-    // Keeps the invariant: old key's ancestor locked region matches, and verifier checks allKeysMandatory.
-    const sideCandidates: Array<{ dIdx: number; score: number }> = [];
-    for (let dIdx = 0; dIdx < numDoors; dIdx++) {
-      if (doorLockId[dIdx] !== -1 || isPathDoor[dIdx] === 1) continue;
-      const ch = childCompOfDoor[dIdx];
-      if (compFreeCount[ch] <= 0) {
-        // Quick check if any descendant has a free cell
-        let foundFree = false;
-        for (let c = 0; c < numComps; c++) {
-          if (compFreeCount[c] > 0 && isInSubtree(ch, c)) {
-            foundFree = true;
-            break;
-          }
-        }
-        if (!foundFree) continue;
-      }
-      const doorZLoad = K > 1 ? usedPerZ[doors[dIdx].z] : 0;
-      sideCandidates.push({ dIdx, score: compMaxDist[ch] - doorZLoad * 10 + rng() * 12 });
-    }
-    sideCandidates.sort((a, b) => b.score - a.score);
-
+    // Precompute regions that actually contain at least one mandatory key so we never waste
+    // attempts on side branches hanging behind the final locked door (e.g. inside goalComp).
     const lowestLockedAncestor = (node: number): number => {
       let cur = node;
       while (cur !== rootComp && cur !== -1) {
@@ -2224,16 +2362,39 @@ function placeDoorsAndKeys(
       else lockByRegion.set(reg, [lid]);
     }
 
-    for (let si = 0; si < Math.min(sideCandidates.length, 16) && !added; si++) {
+    const sideCandidates: Array<{ dIdx: number; score: number }> = [];
+    for (let dIdx = 0; dIdx < numDoors; dIdx++) {
+      if (doorLockId[dIdx] !== -1 || isPathDoor[dIdx] === 1) continue;
+      const ch = childCompOfDoor[dIdx];
+      const sReg = lowestLockedAncestor(treeParent[ch]);
+      const candidateLocks = lockByRegion.get(sReg);
+      if (!candidateLocks || candidateLocks.length === 0) continue;
+
+      let hasFreeInSubtree = compFreeCount[ch] > 0;
+      if (!hasFreeInSubtree) {
+        for (let c = 0; c < numComps; c++) {
+          if (compFreeCount[c] > 0 && isInSubtree(ch, c)) {
+            hasFreeInSubtree = true;
+            break;
+          }
+        }
+      }
+      if (!hasFreeInSubtree) continue;
+
+      const doorZLoad = K > 1 ? usedPerZ[doors[dIdx].z] : 0;
+      sideCandidates.push({ dIdx, score: compMaxDist[ch] - doorZLoad * 10 + rng() * 12 });
+    }
+    sideCandidates.sort((a, b) => b.score - a.score);
+
+    for (let si = 0; si < sideCandidates.length && !added; si++) {
       const sDoor = sideCandidates[si].dIdx;
       const ch = childCompOfDoor[sDoor];
       const sReg = lowestLockedAncestor(treeParent[ch]);
       const candidateLocks = lockByRegion.get(sReg);
       if (!candidateLocks || candidateLocks.length === 0) continue;
 
-      // Pick deepest free target component inside subtree(ch), preferring distant dead ends and balanced Z levels
-      let targetC = -1;
-      let bestTargetScore = -Infinity;
+      // Rank ALL free components inside subtree(ch), preferring distant dead ends and balanced Z levels
+      const targetComps: Array<{ c: number; s: number }> = [];
       for (let c = 0; c < numComps; c++) {
         if (compFreeCount[c] > 0 && isInSubtree(ch, c)) {
           let zBoost = 0;
@@ -2256,55 +2417,68 @@ function placeDoorsAndKeys(
                 : 0;
           const farBoost = compMaxDist[c] >= minPreferredDist ? 24 : -36;
           const distBoost = (compMaxDist[c] / maxDistDenom) * 24;
-          const ts = zBoost + farBoost + distBoost + deadBoost + rng() * 3;
-          if (ts > bestTargetScore) {
-            bestTargetScore = ts;
-            targetC = c;
+          targetComps.push({ c, s: zBoost + farBoost + distBoost + deadBoost + rng() * 3 });
+        }
+      }
+      if (targetComps.length === 0) continue;
+      targetComps.sort((a, b) => b.s - a.s);
+
+      // Shuffle a small slice of candidate locks (starting with a random lock for diversity)
+      const startLockPos = Math.floor(rng() * candidateLocks.length);
+      const lockAttempts = Math.min(candidateLocks.length, 4);
+
+      for (let la = 0; la < lockAttempts && !added; la++) {
+        const mLock = candidateLocks[(startLockPos + la) % candidateLocks.length];
+        // Guard: do not tuck m's key behind a door that sits inside m's own protected subtree
+        if (isInSubtree(childCompOfDoor[doorOfLock[mLock]], ch)) continue;
+
+        const oldC = keyCompOfLock[mLock];
+        const oldCell = placedKeyCell[mLock];
+
+        // Temporarily release k_m so we can pick a valid spaced cell inside targetComps
+        releaseKeyCell(mLock);
+        let relocatedC = -1;
+        let relocatedCell = -1;
+        for (let ti = 0; ti < targetComps.length; ti++) {
+          const tc = targetComps[ti].c;
+          const cell = pickKeyCellInComp(tc, doorOfLock[mLock], lockedCount, mLock);
+          if (cell !== -1) {
+            relocatedC = tc;
+            relocatedCell = cell;
+            break;
           }
         }
-      }
-      if (targetC === -1) continue;
-
-      const mLock = candidateLocks[Math.floor(rng() * candidateLocks.length)];
-      const oldC = keyCompOfLock[mLock];
-      const oldCell = placedKeyCell[mLock];
-      // Guard: do not tuck m's key behind a door that sits inside m's own protected subtree
-      if (isInSubtree(childCompOfDoor[doorOfLock[mLock]], ch)) continue;
-
-      // Temporarily release k_m so we can pick a valid spaced cell inside targetC
-      releaseKeyCell(mLock);
-      const relocatedCell = pickKeyCellInComp(targetC, doorOfLock[mLock], lockedCount, mLock);
-      if (relocatedCell === -1) {
-        assignKeyCell(mLock, oldC, oldCell);
-        continue;
-      }
-      assignKeyCell(mLock, targetC, relocatedCell);
-
-      const ranked = getRankedReachableComps(sDoor, lockedCount, true, -1);
-      const newLockId = lockedCount;
-      doorLockId[sDoor] = newLockId;
-      doorOfLock[newLockId] = sDoor;
-      const tryLimit = Math.min(ranked.length, 16);
-      for (let ci = 0; ci < tryLimit; ci++) {
-        const keyC = ranked[ci];
-        const newCell = pickKeyCellInComp(keyC, sDoor, lockedCount, -1);
-        if (newCell === -1) continue;
-        keyCompOfLock[newLockId] = keyC;
-        if (checkTreeValid(newLockId + 1, true)) {
-          assignKeyCell(newLockId, keyC, newCell);
-          lockedCount++;
-          added = true;
-          break;
+        if (relocatedCell === -1) {
+          assignKeyCell(mLock, oldC, oldCell);
+          continue;
         }
-      }
+        assignKeyCell(mLock, relocatedC, relocatedCell);
 
-      if (!added) {
-        // Revert tentative tuck
-        doorLockId[sDoor] = -1;
-        doorOfLock[newLockId] = -1;
-        keyCompOfLock[newLockId] = -1;
-        releaseKeyCell(mLock);
-        assignKeyCell(mLock, oldC, oldCell);
+        const ranked = getRankedReachableComps(sDoor, lockedCount, true, -1);
+        const newLockId = lockedCount;
+        doorLockId[sDoor] = newLockId;
+        doorOfLock[newLockId] = sDoor;
+        for (let ci = 0; ci < ranked.length; ci++) {
+          const keyC = ranked[ci];
+          const newCell = pickKeyCellInComp(keyC, sDoor, lockedCount, -1);
+          if (newCell === -1) continue;
+          keyCompOfLock[newLockId] = keyC;
+          if (checkTreeValid(newLockId + 1, true)) {
+            assignKeyCell(newLockId, keyC, newCell);
+            lockedCount++;
+            added = true;
+            break;
+          }
+        }
+
+        if (!added) {
+          // Revert tentative tuck
+          doorLockId[sDoor] = -1;
+          doorOfLock[newLockId] = -1;
+          keyCompOfLock[newLockId] = -1;
+          releaseKeyCell(mLock);
+          assignKeyCell(mLock, oldC, oldCell);
+        }
       }
     }
     if (added) continue;
@@ -2360,8 +2534,9 @@ function placeDoorsAndKeys(
   return { doors, doorByEdge, keys, keyByCell };
 }
 
-export function generateMaze(config: MazeConfig, idOrSeed?: string | number): MazeData {
-  const { id: actualId, seed: actualSeed } = parseMazeId(idOrSeed);
+export function generateMaze(config: MazeConfig, seed?: number): MazeData {
+  const actualSeed = seed !== undefined && Number.isFinite(seed) ? (seed >>> 0) : generateRandomSeed();
+  const actualId = encodeMazeId(config, actualSeed);
   const roomsRng = mulberry32(deriveStageSeed(actualSeed, 1));
   const corridorsRng = mulberry32(deriveStageSeed(actualSeed, 2));
   const laddersRng = mulberry32(deriveStageSeed(actualSeed, 3));
