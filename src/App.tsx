@@ -1,7 +1,9 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Check,
   ChevronDown,
   ChevronUp,
+  Copy,
   Eye,
   EyeOff,
   KeyRound,
@@ -20,6 +22,8 @@ import {
   MazeData,
   MazeTheme,
   PlayerState,
+  computeDeadEndLimits,
+  computeDefaultLaddersPerFloor,
   coordToWorldCenter,
   getLockSpec,
   validateMazeConfig,
@@ -27,7 +31,17 @@ import {
 
 type ViewMode = '3d' | '2d';
 
-const DEFAULT_CONFIG: MazeConfig = { M: 8, N: 8, K: 1, M0: 1, N0: 1, K0: 1, keyPercent: 30 };
+const DEFAULT_CONFIG: MazeConfig = {
+  M: 8,
+  N: 8,
+  K: 1,
+  M0: 1,
+  N0: 1,
+  K0: 1,
+  keyPercent: 30,
+  minDeadEndLength: 8,
+  laddersPerFloor: computeDefaultLaddersPerFloor(8, 8),
+};
 
 function makeInitialPlayer(maze: MazeData): PlayerState {
   const c = coordToWorldCenter(maze.entrance.x, maze.entrance.y, maze.entrance.z);
@@ -68,7 +82,59 @@ export default function App() {
   const [inputN0, setInputN0] = useState(String(DEFAULT_CONFIG.N0));
   const [inputK0, setInputK0] = useState(String(DEFAULT_CONFIG.K0));
   const [inputKeyPercent, setInputKeyPercent] = useState(String(DEFAULT_CONFIG.keyPercent));
+  const [inputMinDeadEnd, setInputMinDeadEnd] = useState(String(DEFAULT_CONFIG.minDeadEndLength));
+  const [autoMinDeadEnd, setAutoMinDeadEnd] = useState(true);
+  const [inputLadders, setInputLadders] = useState(String(DEFAULT_CONFIG.laddersPerFloor));
+  const [autoLadders, setAutoLadders] = useState(true);
+  const [inputId, setInputId] = useState(() => maze.id);
+  const [lockId, setLockId] = useState(false);
+  const [copiedId, setCopiedId] = useState(false);
+  const copiedTimerRef = useRef<number | null>(null);
   const [formError, setFormError] = useState<string | null>(null);
+
+  const liveLimits = useMemo(() => {
+    const parsePos = (s: string, fallback: number) => {
+      const n = Number.parseInt(s.trim(), 10);
+      return Number.isSafeInteger(n) && n >= 1 ? n : fallback;
+    };
+    const M = Math.min(256, parsePos(inputM, DEFAULT_CONFIG.M));
+    const N = Math.min(256, parsePos(inputN, DEFAULT_CONFIG.N));
+    const K = Math.min(64, parsePos(inputK, DEFAULT_CONFIG.K));
+    const M0 = Math.min(M, parsePos(inputM0, DEFAULT_CONFIG.M0));
+    const N0 = Math.min(N, parsePos(inputN0, DEFAULT_CONFIG.N0));
+    const K0 = Math.min(K, parsePos(inputK0, DEFAULT_CONFIG.K0));
+    return {
+      deadEnd: computeDeadEndLimits({ M, N, K, M0, N0, K0 }),
+      ladders: {
+        show: K > 1,
+        max: Math.max(1, Math.min(64, M * N)),
+        defaultVal: computeDefaultLaddersPerFloor(M, N),
+      },
+    };
+  }, [inputM, inputN, inputK, inputM0, inputN0, inputK0]);
+
+  const liveDeadEndLimits = liveLimits.deadEnd;
+  const liveLadderLimits = liveLimits.ladders;
+
+  const prevDefaultDeadEndRef = useRef(liveDeadEndLimits.defaultDeadEndLength);
+  useEffect(() => {
+    if (prevDefaultDeadEndRef.current !== liveDeadEndLimits.defaultDeadEndLength) {
+      prevDefaultDeadEndRef.current = liveDeadEndLimits.defaultDeadEndLength;
+      if (autoMinDeadEnd) {
+        setInputMinDeadEnd(String(liveDeadEndLimits.defaultDeadEndLength));
+      }
+    }
+  }, [autoMinDeadEnd, liveDeadEndLimits.defaultDeadEndLength]);
+
+  const prevDefaultLaddersRef = useRef(liveLadderLimits.defaultVal);
+  useEffect(() => {
+    if (prevDefaultLaddersRef.current !== liveLadderLimits.defaultVal) {
+      prevDefaultLaddersRef.current = liveLadderLimits.defaultVal;
+      if (autoLadders) {
+        setInputLadders(String(liveLadderLimits.defaultVal));
+      }
+    }
+  }, [autoLadders, liveLadderLimits.defaultVal]);
 
   // Synchronized player state across 2D & 3D
   const playerRef = useRef<PlayerState>(makeInitialPlayer(maze));
@@ -105,8 +171,49 @@ export default function App() {
   useEffect(() => {
     return () => {
       if (toastTimerRef.current !== null) window.clearTimeout(toastTimerRef.current);
+      if (copiedTimerRef.current !== null) window.clearTimeout(copiedTimerRef.current);
     };
   }, []);
+
+  const handleCopyId = useCallback(async () => {
+    const idToCopy = maze.id;
+    let ok = false;
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(idToCopy);
+        ok = true;
+      }
+    } catch {
+      ok = false;
+    }
+    if (!ok) {
+      try {
+        const ta = document.createElement('textarea');
+        ta.value = idToCopy;
+        ta.setAttribute('readonly', '');
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        ta.style.pointerEvents = 'none';
+        document.body.appendChild(ta);
+        ta.select();
+        ok = document.execCommand('copy');
+        document.body.removeChild(ta);
+      } catch {
+        ok = false;
+      }
+    }
+    if (ok) {
+      setCopiedId(true);
+      if (copiedTimerRef.current !== null) window.clearTimeout(copiedTimerRef.current);
+      copiedTimerRef.current = window.setTimeout(() => {
+        setCopiedId(false);
+        copiedTimerRef.current = null;
+      }, 1500);
+      notify(`ID скопирован: ${idToCopy}`);
+    } else {
+      notify(`Не удалось скопировать ID: ${idToCopy}`);
+    }
+  }, [maze.id, notify]);
 
   // Keyboard shortcut: H toggles bottom control dock
   useEffect(() => {
@@ -241,6 +348,8 @@ export default function App() {
         inputN0,
         inputK0,
         inputKeyPercent,
+        autoMinDeadEnd ? undefined : inputMinDeadEnd,
+        autoLadders ? undefined : inputLadders,
       );
       if (!validation.ok || !validation.config) {
         setFormError(validation.error ?? 'Проверьте введённые размеры.');
@@ -254,6 +363,8 @@ export default function App() {
       setInputN0(String(cfg.N0));
       setInputK0(String(cfg.K0));
       setInputKeyPercent(String(cfg.keyPercent));
+      setInputMinDeadEnd(String(cfg.minDeadEndLength));
+      setInputLadders(String(cfg.laddersPerFloor));
 
       // Trimmed hedge style only allowed for single-level K = 1
       if (cfg.K > 1 && theme === 'hedge') {
@@ -261,10 +372,12 @@ export default function App() {
         notify('Для многоуровневого лабиринта (K > 1) стиль «Кустарник» переключён на «Кирпич».');
       }
 
-      const nextMaze = generateMaze(cfg);
+      const requestedId = lockId && inputId.trim() !== '' ? inputId.trim() : undefined;
+      const nextMaze = generateMaze(cfg, requestedId);
       const nextPlayer = makeInitialPlayer(nextMaze);
       playerRef.current = nextPlayer;
 
+      setInputId(nextMaze.id);
       setMaze(nextMaze);
       setPlayerHud({ ...nextPlayer });
       setLayer2D(nextMaze.entrance.z);
@@ -282,7 +395,7 @@ export default function App() {
         notify(nextMaze.verification.errors[0] ?? 'Ошибка проверки графа лабиринта.');
       }
     },
-    [inputM, inputN, inputK, inputM0, inputN0, inputK0, inputKeyPercent, theme, notify],
+    [inputM, inputN, inputK, inputM0, inputN0, inputK0, inputKeyPercent, inputMinDeadEnd, autoMinDeadEnd, inputLadders, autoLadders, inputId, lockId, theme, notify],
   );
 
   const handleSwitchTheme = (nextTheme: MazeTheme) => {
@@ -357,6 +470,22 @@ export default function App() {
           <span className="font-mono-nums">
             ({playerHud.cellX + 1}, {playerHud.cellY + 1}, {playerHud.cellZ + 1})
           </span>
+          <span aria-hidden="true" className="text-white/20">·</span>
+          <button
+            type="button"
+            onClick={handleCopyId}
+            className="flex items-center gap-1 text-[#98A2B3] hover:text-[#F3F5F8] transition-colors cursor-pointer"
+            title="Скопировать ID лабиринта"
+            aria-label={`Скопировать ID ${maze.id}`}
+          >
+            <span>ID:</span>
+            <strong className="font-mono-nums font-medium text-[#E4E7EC]">{maze.id}</strong>
+            {copiedId ? (
+              <Check className="w-3 h-3 text-emerald-400" aria-hidden="true" />
+            ) : (
+              <Copy className="w-3 h-3 opacity-70" aria-hidden="true" />
+            )}
+          </button>
           {totalKeys > 0 && (
             <>
               <span aria-hidden="true" className="text-white/20">·</span>
@@ -496,6 +625,23 @@ export default function App() {
                 </>
               )}
             </div>
+            <div className="mt-3 flex items-center justify-center gap-2 text-xs text-[#98A2B3]">
+              <span>ID лабиринта:</span>
+              <strong className="font-mono-nums text-[#F3F5F8] tracking-wide">{maze.id}</strong>
+              <button
+                type="button"
+                onClick={handleCopyId}
+                className="p-1 rounded hover:bg-white/10 text-[#C6CEDB] hover:text-white transition-colors cursor-pointer"
+                title="Скопировать ID"
+                aria-label="Скопировать ID лабиринта"
+              >
+                {copiedId ? (
+                  <Check className="w-3.5 h-3.5 text-emerald-400" aria-hidden="true" />
+                ) : (
+                  <Copy className="w-3.5 h-3.5" aria-hidden="true" />
+                )}
+              </button>
+            </div>
             <div className="mt-5 flex items-center justify-center gap-2.5">
               <button
                 type="button"
@@ -517,7 +663,7 @@ export default function App() {
       )}
 
       {/* Collapsible Bottom Control Dock (zero mid-viewport occlusion) */}
-      <div className="fixed bottom-3 left-1/2 -translate-x-1/2 z-20 w-[min(1060px,96vw)] flex flex-col items-center">
+      <div className="fixed bottom-3 left-1/2 -translate-x-1/2 z-20 w-[min(1160px,96vw)] flex flex-col items-center">
         <button
           type="button"
           onClick={() => setDockOpen((v) => !v)}
@@ -624,6 +770,106 @@ export default function App() {
                     title="Процент запертых дверей с ключами от общего числа дверей (0–100%)"
                   />
                 </label>
+
+                <label className="flex items-center gap-1.5">
+                  <span className="text-[#98A2B3] whitespace-nowrap">Тупик мин.</span>
+                  <input
+                    type="number"
+                    min={0}
+                    max={liveDeadEndLimits.maxDeadEndLength}
+                    value={inputMinDeadEnd}
+                    placeholder={String(liveDeadEndLimits.defaultDeadEndLength)}
+                    onChange={(e) => {
+                      const v = e.target.value;
+                      if (v.trim() === '') {
+                        setAutoMinDeadEnd(true);
+                        setInputMinDeadEnd('');
+                      } else {
+                        setAutoMinDeadEnd(false);
+                        setInputMinDeadEnd(v);
+                      }
+                    }}
+                    className="w-13 px-1.5 py-1 text-center rounded bg-white/[0.06] border border-white/12 text-xs font-mono-nums text-white"
+                    title={`Минимальная длина тупика в клетках от развилки (0 — отключить, макс. ${liveDeadEndLimits.maxDeadEndLength} для сохранения ≥ ${liveDeadEndLimits.minJunctions} развилок). Авто: min(M, N) с ограничением по максимуму.`}
+                  />
+                  <span className="text-[11px] font-mono-nums text-[#7C8698] whitespace-nowrap">
+                    /{liveDeadEndLimits.maxDeadEndLength}
+                  </span>
+                </label>
+
+                {liveLadderLimits.show && (
+                  <label className="flex items-center gap-1.5">
+                    <span className="text-[#98A2B3] whitespace-nowrap">Лестниц/эт.</span>
+                    <input
+                      type="number"
+                      min={1}
+                      max={liveLadderLimits.max}
+                      value={inputLadders}
+                      placeholder={String(liveLadderLimits.defaultVal)}
+                      onChange={(e) => {
+                        const v = e.target.value;
+                        if (v.trim() === '') {
+                          setAutoLadders(true);
+                          setInputLadders('');
+                        } else {
+                          setAutoLadders(false);
+                          setInputLadders(v);
+                        }
+                      }}
+                      className="w-12 px-1.5 py-1 text-center rounded bg-white/[0.06] border border-white/12 text-xs font-mono-nums text-white"
+                      title={`Целевое число переходов (лестниц) между соседними этажами (1–${liveLadderLimits.max}, авто: ${liveLadderLimits.defaultVal}).`}
+                    />
+                    <span className="text-[11px] font-mono-nums text-[#7C8698] whitespace-nowrap">
+                      /{liveLadderLimits.max}
+                    </span>
+                  </label>
+                )}
+
+                {/* Reproducible maze ID input + lock + copy */}
+                <div className="flex items-center gap-1.5">
+                  <label className="flex items-center gap-1.5">
+                    <span className="text-[#98A2B3] whitespace-nowrap">ID</span>
+                    <input
+                      type="text"
+                      maxLength={24}
+                      value={inputId}
+                      onChange={(e) => {
+                        const v = e.target.value;
+                        setInputId(v);
+                        setLockId(v.trim() !== '');
+                      }}
+                      placeholder="Авто"
+                      spellCheck={false}
+                      className="w-24 px-1.5 py-1 text-center rounded bg-white/[0.06] border border-white/12 text-xs font-mono-nums uppercase text-white tracking-wide"
+                      title="ID лабиринта (короткий код или число). При вводе фиксация включается автоматически."
+                    />
+                  </label>
+                  <label
+                    className="flex items-center gap-1 text-[11px] text-[#98A2B3] hover:text-[#E4E7EC] cursor-pointer select-none whitespace-nowrap"
+                    title="Если включено, повторная генерация использует указанный ID"
+                  >
+                    <input
+                      type="checkbox"
+                      checked={lockId}
+                      onChange={(e) => setLockId(e.target.checked)}
+                      className="accent-[#E5A93C] cursor-pointer"
+                    />
+                    Фикс.
+                  </label>
+                  <button
+                    type="button"
+                    onClick={handleCopyId}
+                    className="p-1 rounded bg-white/[0.05] border border-white/10 text-[#C6CEDB] hover:text-white hover:bg-white/10 transition-colors cursor-pointer"
+                    title="Скопировать ID лабиринта"
+                    aria-label="Скопировать ID лабиринта"
+                  >
+                    {copiedId ? (
+                      <Check className="w-3.5 h-3.5 text-emerald-400" aria-hidden="true" />
+                    ) : (
+                      <Copy className="w-3.5 h-3.5" aria-hidden="true" />
+                    )}
+                  </button>
+                </div>
 
                 {/* Style selector */}
                 <div className="flex items-center p-0.5 bg-white/[0.05] rounded-md border border-white/10" role="group" aria-label="Стиль оформления">
@@ -752,9 +998,32 @@ export default function App() {
                   Дверей: <strong className="text-[#E4E7EC] font-medium">{normalDoorsCount}</strong>
                   {lockedDoorsCount > 0 ? ` + ${lockedDoorsCount} зап. (${maze.config.keyPercent}%)` : ` (${maze.config.keyPercent}%)`}
                 </span>
+                {maze.config.K > 1 && (
+                  <>
+                    <span aria-hidden="true" className="text-white/20">·</span>
+                    <span>
+                      Лестниц: <strong className="text-[#E4E7EC] font-medium">{maze.verification.ladderCount}</strong>
+                    </span>
+                  </>
+                )}
                 <span aria-hidden="true" className="text-white/20">·</span>
                 <span>
                   Путь: <strong className="text-[#E5A93C] font-medium">{maze.verification.shortestPathLength}</strong>
+                </span>
+                <span aria-hidden="true" className="text-white/20">·</span>
+                <span
+                  title={`Тупиков: ${maze.verification.deadEndCount}, развилок (степень ≥ 3): ${maze.verification.junctionCount}`}
+                >
+                  Тупики:{' '}
+                  <strong className={maze.verification.shortDeadEndCount > 0 ? 'text-amber-300 font-medium' : 'text-[#E4E7EC] font-medium'}>
+                    {maze.verification.deadEndCount === 0
+                      ? 'нет'
+                      : maze.config.minDeadEndLength > 0
+                        ? `≥${maze.verification.minDeadEndLengthFound}/${maze.config.minDeadEndLength}`
+                        : `≥${maze.verification.minDeadEndLengthFound}`}
+                  </strong>
+                  {' · '}
+                  разв. <strong className="text-[#E4E7EC] font-medium">{maze.verification.junctionCount}</strong>
                 </span>
                 <span aria-hidden="true" className="text-white/20">·</span>
                 <span

@@ -115,6 +115,61 @@ export interface MazeConfig {
   K0: number;
   /** Percentage of placed doors that are locked with a matching key (0..100) */
   keyPercent: number;
+  /** Minimum dead-end length in cells from nearest junction/room (0 disables constraint) */
+  minDeadEndLength: number;
+  /** Target number of corridor ladders between each pair of adjacent floors (used when K > 1) */
+  laddersPerFloor: number;
+}
+
+export function computeDefaultLaddersPerFloor(M: number, N: number): number {
+  const maxL = Math.max(1, Math.min(64, M * N));
+  return Math.max(1, Math.min(maxL, 12, Math.round(Math.sqrt(M * N) / 5)));
+}
+
+export interface DeadEndLimits {
+  maxDeadEndLength: number;
+  minJunctions: number;
+  estimatedCorridorCells: number;
+  defaultDeadEndLength: number;
+  estimatedRoomCells: number;
+}
+
+/**
+ * Estimates the upper bound for minimum dead-end length so the maze retains at least
+ * J_min = max(2, round(sqrt(V_eff) / 2)) junctions and does not degenerate into a snake.
+ */
+export function computeDeadEndLimits(
+  dim: Pick<MazeConfig, 'M' | 'N' | 'K' | 'M0' | 'N0' | 'K0'>,
+): DeadEndLimits {
+  const M = Math.max(1, dim.M);
+  const N = Math.max(1, dim.N);
+  const K = Math.max(1, dim.K);
+  const M0 = Math.max(1, Math.min(dim.M0, M));
+  const N0 = Math.max(1, Math.min(dim.N0, N));
+  const K0 = Math.max(1, Math.min(dim.K0, K));
+
+  const total = M * N * K;
+  let estimatedRoomCells = 0;
+  if (M0 > 1 || N0 > 1 || K0 > 1) {
+    const avgVol = Math.max(2, ((M0 + 1) * 0.5) * ((N0 + 1) * 0.5) * ((K0 + 1) * 0.5));
+    const targetRooms = Math.max(1, Math.min(250, Math.round((total * 0.28) / avgVol)));
+    estimatedRoomCells = Math.min(Math.max(0, total - 2), Math.round(targetRooms * avgVol));
+  }
+
+  const estimatedCorridorCells = Math.max(0, total - estimatedRoomCells);
+  const minSpine = (M - 1) + (N - 1) + (K - 1);
+  const minJunctions = Math.max(2, Math.round(Math.sqrt(estimatedCorridorCells) / 2));
+  const numerator = estimatedCorridorCells - minSpine - minJunctions;
+  const maxDeadEndLength = numerator <= 0 ? 0 : Math.floor(numerator / minJunctions);
+  const defaultDeadEndLength = Math.min(Math.min(M, N), maxDeadEndLength);
+
+  return {
+    maxDeadEndLength,
+    minJunctions,
+    estimatedCorridorCells,
+    defaultDeadEndLength,
+    estimatedRoomCells,
+  };
 }
 
 export interface VerificationReport {
@@ -132,10 +187,16 @@ export interface VerificationReport {
   totalCells: number;
   shortestPathLength: number; // number of transitions
   basePathLength: number; // ignoring keys/locks
+  deadEndCount: number; // non-room deg===1 tips excluding entrance & exit
+  minDeadEndLengthFound: number; // 0 when no dead ends exist
+  shortDeadEndCount: number; // dead ends shorter than config.minDeadEndLength
+  junctionCount: number; // non-room cells with deg >= 3
+  ladderCount: number; // vertical corridor transitions between adjacent floors (outside rooms)
 }
 
 export interface MazeData {
   config: MazeConfig;
+  id: string;
   seed: number;
   /** Bitmask per cell indexed by z * M * N + y * M + x */
   passages: Uint8Array;
@@ -182,6 +243,78 @@ export function indexToCoord(idx: number, M: number, N: number): CellCoord {
   const y = Math.floor(rem / M);
   const x = rem - y * M;
   return { x, y, z };
+}
+
+const MAZE_ID_ALPHABET = '23456789ABCDEFGHJKLMNPQRSTUVWXYZ';
+
+function fmix32(h: number): number {
+  let x = h >>> 0;
+  x ^= x >>> 16;
+  x = Math.imul(x, 0x85ebca6b) >>> 0;
+  x ^= x >>> 13;
+  x = Math.imul(x, 0xc2b2ae35) >>> 0;
+  x ^= x >>> 16;
+  return x >>> 0;
+}
+
+function hashStringToSeed(str: string): number {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < str.length; i++) {
+    h ^= str.charCodeAt(i);
+    h = Math.imul(h, 0x01000193) >>> 0;
+  }
+  return fmix32(h);
+}
+
+/** Generates a short 8-character unambiguous uppercase alphanumeric maze ID. */
+export function generateRandomMazeId(): string {
+  let out = '';
+  if (typeof globalThis !== 'undefined' && globalThis.crypto?.getRandomValues) {
+    const buf = new Uint8Array(8);
+    globalThis.crypto.getRandomValues(buf);
+    for (let i = 0; i < 8; i++) {
+      out += MAZE_ID_ALPHABET[buf[i] & 31];
+    }
+    return out;
+  }
+  for (let i = 0; i < 8; i++) {
+    out += MAZE_ID_ALPHABET[Math.floor(Math.random() * 32)];
+  }
+  return out;
+}
+
+/**
+ * Normalizes a user-provided ID (integer number, decimal string, or alphanumeric string)
+ * into a canonical display ID and deterministic 32-bit unsigned root seed.
+ */
+export function parseMazeId(raw?: string | number | null): { id: string; seed: number } {
+  if (typeof raw === 'number') {
+    if (Number.isFinite(raw)) {
+      const seed = raw >>> 0;
+      return { id: String(seed), seed };
+    }
+    const id = generateRandomMazeId();
+    return { id, seed: hashStringToSeed(id) };
+  }
+  const trimmed = (raw ?? '').trim();
+  if (trimmed === '') {
+    const id = generateRandomMazeId();
+    return { id, seed: hashStringToSeed(id) };
+  }
+  if (/^\d+$/.test(trimmed) && trimmed.length <= 10) {
+    const val = Number.parseInt(trimmed, 10);
+    if (Number.isSafeInteger(val) && val <= 0xffffffff) {
+      const seed = val >>> 0;
+      return { id: String(seed), seed };
+    }
+  }
+  const id = trimmed.toUpperCase();
+  return { id, seed: hashStringToSeed(id) };
+}
+
+/** Derives an uncorrelated 32-bit PRNG seed for a specific generation stage from rootSeed. */
+export function deriveStageSeed(rootSeed: number, stageSalt: number): number {
+  return fmix32((rootSeed ^ Math.imul(stageSalt, 0x9e3779b1)) >>> 0);
 }
 
 export function inBounds(x: number, y: number, z: number, M: number, N: number, K: number): boolean {
@@ -236,6 +369,8 @@ export function validateMazeConfig(
   rawN0: string,
   rawK0: string,
   rawKeyPercent = '30',
+  rawMinDeadEndLength?: string,
+  rawLaddersPerFloor?: string,
 ): ValidationResult {
   const warnings: string[] = [];
 
@@ -321,9 +456,40 @@ export function validateMazeConfig(
     K0 = K;
   }
 
+  const limits = computeDeadEndLimits({ M, N, K, M0, N0, K0 });
+  let minDeadEndLength = limits.defaultDeadEndLength;
+  if (rawMinDeadEndLength !== undefined && rawMinDeadEndLength.trim() !== '') {
+    const parsedDead = parseIntStrict(rawMinDeadEndLength, 'Тупик мин.', 0);
+    if (typeof parsedDead === 'string') return { ok: false, error: parsedDead, warnings };
+    if (parsedDead > limits.maxDeadEndLength) {
+      const roomNote = limits.estimatedRoomCells > 0 ? ' с залами' : '';
+      return {
+        ok: false,
+        error: `Макс. длина тупика для ${M}×${N}×${K}${roomNote} — ${limits.maxDeadEndLength} (иначе не хватит клеток для ${limits.minJunctions} развилок).`,
+        warnings,
+      };
+    }
+    minDeadEndLength = parsedDead;
+  }
+
+  const maxLadders = Math.max(1, Math.min(64, M * N));
+  let laddersPerFloor = computeDefaultLaddersPerFloor(M, N);
+  if (rawLaddersPerFloor !== undefined && rawLaddersPerFloor.trim() !== '') {
+    const parsedLadders = parseIntStrict(rawLaddersPerFloor, 'Лестниц/эт.', 1);
+    if (typeof parsedLadders === 'string') return { ok: false, error: parsedLadders, warnings };
+    if (parsedLadders > maxLadders) {
+      return {
+        ok: false,
+        error: `Число лестниц на этаж для ${M}×${N} не должно превышать ${maxLadders}.`,
+        warnings,
+      };
+    }
+    laddersPerFloor = parsedLadders;
+  }
+
   return {
     ok: true,
-    config: { M, N, K, M0, N0, K0, keyPercent },
+    config: { M, N, K, M0, N0, K0, keyPercent, minDeadEndLength, laddersPerFloor },
     warnings,
   };
 }

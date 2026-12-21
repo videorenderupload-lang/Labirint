@@ -3,7 +3,6 @@ import {
   DIRECTIONS,
   DIR_PX,
   DIR_PY,
-  DIR_PZ,
   DoorAxis,
   DoorData,
   KeyData,
@@ -11,9 +10,11 @@ import {
   MazeData,
   RoomData,
   cellIndex,
+  deriveStageSeed,
   indexToCoord,
+  parseMazeId,
 } from './types';
-import { findBridgeEdges, verifyMaze } from './verifier';
+import { analyzeDeadEnds, findBridgeEdges, verifyMaze } from './verifier';
 
 function mulberry32(seed: number): () => number {
   let a = seed >>> 0;
@@ -118,6 +119,27 @@ function placeRooms(
   return { rooms, targetRoomCount };
 }
 
+function popcount6(mask: number): number {
+  return (
+    ((mask & 1) !== 0 ? 1 : 0) +
+    ((mask & 2) !== 0 ? 1 : 0) +
+    ((mask & 4) !== 0 ? 1 : 0) +
+    ((mask & 8) !== 0 ? 1 : 0) +
+    ((mask & 16) !== 0 ? 1 : 0) +
+    ((mask & 32) !== 0 ? 1 : 0)
+  );
+}
+
+function openDirEdge(passages: Uint8Array, u: number, v: number, bit: number, opp: number): void {
+  passages[u] |= bit;
+  passages[v] |= opp;
+}
+
+function closeDirEdge(passages: Uint8Array, u: number, v: number, bit: number, opp: number): void {
+  passages[u] &= ~bit;
+  passages[v] &= ~opp;
+}
+
 class UnionFind {
   parent: Int32Array;
   rank: Uint8Array;
@@ -148,6 +170,975 @@ class UnionFind {
       this.rank[ra]++;
     }
     return true;
+  }
+}
+
+/**
+ * Iterative O(V) Growing Tree carver restricted to horizontal moves within each floor.
+ * Multi-level rooms are absorbed as unified nodes (each cell continues horizontally on
+ * its own Z level), keeping vertical corridor transitions to the strict minimum placed
+ * afterward by `connectLayersWithMinimalLadders`.
+ */
+function carveGrowingTreeWithRooms(
+  config: MazeConfig,
+  passages: Uint8Array,
+  roomMap: Int16Array,
+  rooms: RoomData[],
+  rng: () => number,
+): void {
+  const { M, N, K } = config;
+  const MN = M * N;
+  const total = MN * K;
+  const visited = new Uint8Array(total);
+  const prevDir = new Int8Array(total).fill(-1);
+  const active: number[] = [];
+
+  const backtrackBias = config.minDeadEndLength > 0 ? 1.0 : 0.85;
+  const momentumBoost = config.minDeadEndLength > 0 ? 1.55 : 1.1;
+  const usePocketFill = config.minDeadEndLength > 0;
+
+  const markCellOrRoom = (startCell: number) => {
+    const rId = roomMap[startCell];
+    if (rId === -1) {
+      visited[startCell] = 1;
+      active.push(startCell);
+      return;
+    }
+    const r = rooms[rId];
+    const roomCells: number[] = [];
+    for (let z = r.z0; z < r.z0 + r.sz; z++) {
+      for (let y = r.y0; y < r.y0 + r.sy; y++) {
+        for (let x = r.x0; x < r.x0 + r.sx; x++) {
+          const idx = cellIndex(x, y, z, M, N);
+          if (visited[idx] === 0) {
+            visited[idx] = 1;
+            roomCells.push(idx);
+          }
+        }
+      }
+    }
+    for (let i = roomCells.length - 1; i > 0; i--) {
+      const j = Math.floor(rng() * (i + 1));
+      const tmp = roomCells[i];
+      roomCells[i] = roomCells[j];
+      roomCells[j] = tmp;
+    }
+    for (let i = 0; i < roomCells.length; i++) {
+      active.push(roomCells[i]);
+    }
+  };
+
+  // Preallocated horizontal neighbor candidate buffers (max 4 neighbors)
+  const candV = new Int32Array(4);
+  const candBit = new Uint8Array(4);
+  const candOpp = new Uint8Array(4);
+  const candDir = new Int8Array(4);
+  const candW = new Float64Array(4);
+
+  const expandFrom = (seedCell: number) => {
+    markCellOrRoom(seedCell);
+    while (active.length > 0) {
+      const aLen = active.length;
+      let aIdx = aLen - 1;
+      if (aLen > 1 && rng() >= backtrackBias) {
+        const span = Math.max(2, Math.min(aLen, Math.ceil(aLen * 0.35)));
+        aIdx = aLen - 1 - Math.floor(rng() * span);
+      }
+      const u = active[aIdx];
+      const z = Math.floor(u / MN);
+      const rem = u - z * MN;
+      const y = Math.floor(rem / M);
+      const x = rem - y * M;
+      const uPrev = prevDir[u];
+
+      let count = 0;
+      let totalW = 0;
+
+      const countUnvisitedHoriz = (cell: number): number => {
+        const cz = Math.floor(cell / MN);
+        const crem = cell - cz * MN;
+        const cy = Math.floor(crem / M);
+        const cx = crem - cy * M;
+        let c = 0;
+        if (cx + 1 < M && visited[cell + 1] === 0) c++;
+        if (cx > 0 && visited[cell - 1] === 0) c++;
+        if (cy + 1 < N && visited[cell + M] === 0) c++;
+        if (cy > 0 && visited[cell - M] === 0) c++;
+        return c;
+      };
+
+      const tryAdd = (v: number, bit: number, opp: number, dirIdx: number) => {
+        if (visited[v] !== 0) return;
+        let w = 1.0;
+        if (dirIdx === uPrev) w *= momentumBoost;
+        if (usePocketFill && roomMap[v] === -1) {
+          const openAhead = countUnvisitedHoriz(v);
+          if (openAhead <= 1) w *= 3.8;
+          else if (openAhead === 2) w *= 1.55;
+        }
+        w *= 0.78 + rng() * 0.44;
+        candV[count] = v;
+        candBit[count] = bit;
+        candOpp[count] = opp;
+        candDir[count] = dirIdx;
+        candW[count] = w;
+        totalW += w;
+        count++;
+      };
+
+      if (x + 1 < M) tryAdd(u + 1, 1, 2, 0);
+      if (x > 0) tryAdd(u - 1, 2, 1, 1);
+      if (y + 1 < N) tryAdd(u + M, 4, 8, 2);
+      if (y > 0) tryAdd(u - M, 8, 4, 3);
+
+      if (count === 0) {
+        active[aIdx] = active[aLen - 1];
+        active.pop();
+        continue;
+      }
+
+      let pick = 0;
+      if (count > 1) {
+        let r = rng() * totalW;
+        for (let i = 0; i < count; i++) {
+          r -= candW[i];
+          if (r <= 0) {
+            pick = i;
+            break;
+          }
+        }
+      }
+
+      const v = candV[pick];
+      openDirEdge(passages, u, v, candBit[pick], candOpp[pick]);
+      prevDir[v] = candDir[pick];
+      markCellOrRoom(v);
+    }
+  };
+
+  // Carve each level horizontally; multi-level rooms already link spanned layers together
+  for (let i = 0; i < total; i++) {
+    if (visited[i] === 0) expandFrom(i);
+  }
+}
+
+/**
+ * Connects horizontally carved layers using configurable well-spaced vertical ladders:
+ * first ensures full connectivity across every floor gap (z <-> z+1), then adds extra
+ * farthest-point-sampled corridor ladders up to `config.laddersPerFloor` per gap.
+ */
+function connectLayersWithLadders(
+  config: MazeConfig,
+  passages: Uint8Array,
+  roomMap: Int16Array,
+  startIdx: number,
+  endIdx: number,
+  rng: () => number,
+): Uint8Array | null {
+  const { M, N, K } = config;
+  if (K <= 1) return null;
+  const MN = M * N;
+  const total = MN * K;
+  const targetPerGap = Math.max(1, Math.min(MN, config.laddersPerFloor || 1));
+
+  const uf = new UnionFind(total);
+  for (let u = 0; u < total; u++) {
+    const mk = passages[u];
+    const z = Math.floor(u / MN);
+    const rem = u - z * MN;
+    const y = Math.floor(rem / M);
+    const x = rem - y * M;
+    if ((mk & 1) !== 0 && x + 1 < M) uf.union(u, u + 1);
+    if ((mk & 4) !== 0 && y + 1 < N) uf.union(u, u + M);
+    if ((mk & 16) !== 0 && z + 1 < K) uf.union(u, u + MN);
+  }
+
+  const placedX: number[] = [];
+  const placedY: number[] = [];
+  const placedZ: number[] = [];
+  const usedLadderCell = new Uint8Array(total);
+  const startX = startIdx % M;
+  const startY = Math.floor(startIdx / M) % N;
+  const endX = endIdx % M;
+  const endY = Math.floor(endIdx / M) % N;
+
+  const scoreCandidate = (
+    u: number,
+    v: number,
+    x: number,
+    y: number,
+    z: number,
+    gapX: number[],
+    gapY: number[],
+  ): number => {
+    const r1 = roomMap[u];
+    const r2 = roomMap[v];
+    const roomPenalty = (r1 !== -1 ? 45 : 0) + (r2 !== -1 ? 45 : 0);
+    const stackPenalty = (usedLadderCell[u] ? 100 : 0) + (usedLadderCell[v] ? 100 : 0);
+    const endPenalty = u === startIdx || v === startIdx || u === endIdx || v === endIdx ? 22 : 0;
+
+    let minDist = Math.hypot(M, N);
+    if (gapX.length > 0) {
+      minDist = Infinity;
+      for (let i = 0; i < gapX.length; i++) {
+        const d = Math.hypot(x - gapX[i], y - gapY[i]);
+        if (d < minDist) minDist = d;
+      }
+    } else if (placedX.length > 0) {
+      minDist = Infinity;
+      for (let i = 0; i < placedX.length; i++) {
+        const dzWeight = Math.abs(placedZ[i] - z) === 1 ? 1.0 : 0.45;
+        const d = Math.hypot(x - placedX[i], y - placedY[i]) / Math.max(0.45, dzWeight);
+        if (d < minDist) minDist = d;
+      }
+    } else {
+      minDist = Math.hypot(x - startX, y - startY);
+    }
+
+    const exitDistBonus = z === K - 2 && gapX.length === 0 ? Math.hypot(x - endX, y - endY) * 0.6 : 0;
+    return minDist + exitDistBonus - roomPenalty - stackPenalty - endPenalty + rng() * 1.4;
+  };
+
+  // On multi-floor mazes with multiple ladders per gap, reserve a small bridge-gated
+  // exit wing on the top floor (z = K - 1) so extra ladders never collapse every
+  // entrance->exit bridge down to a tiny stem right next to spawn.
+  const protectedExitWing = new Uint8Array(total);
+  let hasProtectedWing = false;
+  if (K > 1 && targetPerGap >= 2 && MN >= 16 && endIdx >= (K - 1) * MN) {
+    const topBase = (K - 1) * MN;
+    const minWing = Math.max(2, Math.min(4, Math.floor(MN * 0.05)));
+    const maxWing = Math.max(minWing + 2, Math.min(28, Math.floor(MN * 0.25)));
+    const endLocal = endIdx - topBase;
+
+    const getTopNeighbors = (lu: number): number[] => {
+      const u = topBase + lu;
+      const ly = Math.floor(lu / M);
+      const lx = lu - ly * M;
+      const mk = passages[u];
+      const out: number[] = [];
+      if ((mk & 1) !== 0 && lx + 1 < M) out.push(lu + 1);
+      if ((mk & 2) !== 0 && lx > 0) out.push(lu - 1);
+      if ((mk & 4) !== 0 && ly + 1 < N) out.push(lu + M);
+      if ((mk & 8) !== 0 && ly > 0) out.push(lu - M);
+      return out;
+    };
+
+    const collectExitWing = (): Uint8Array | null => {
+      if ((passages[endIdx] & 32) !== 0 || roomMap[endIdx] !== -1) return null;
+      const endNbrs = getTopNeighbors(endLocal);
+
+      if (endNbrs.length === 1) {
+        const wing = new Uint8Array(MN);
+        wing[endLocal] = 1;
+        let count = 1;
+        let cur = endLocal;
+        while (count < maxWing) {
+          const nexts = getTopNeighbors(cur).filter((lv) => wing[lv] === 0);
+          if (nexts.length !== 1) break;
+          const nxt = nexts[0];
+          if ((passages[topBase + nxt] & 32) !== 0 || roomMap[topBase + nxt] !== -1) break;
+          wing[nxt] = 1;
+          count++;
+          cur = nxt;
+        }
+        let exits = 0;
+        for (let lu = 0; lu < MN; lu++) {
+          if (wing[lu] === 0) continue;
+          const nbrs = getTopNeighbors(lu);
+          for (let i = 0; i < nbrs.length; i++) {
+            if (wing[nbrs[i]] === 0) exits++;
+          }
+        }
+        return exits === 1 && MN - count >= targetPerGap + 2 ? wing : null;
+      }
+
+      if (endNbrs.length === 2) {
+        // Pick the smaller side subtree attached to endIdx (leaving the other neighbor as the single exit bridge)
+        let bestWing: Uint8Array | null = null;
+        let bestCount = Infinity;
+        for (let side = 0; side < 2; side++) {
+          const seed = endNbrs[side];
+          const wing = new Uint8Array(MN);
+          wing[endLocal] = 1;
+          wing[seed] = 1;
+          const q = [seed];
+          let count = 2;
+          let ok = (passages[topBase + seed] & 32) === 0 && roomMap[topBase + seed] === -1;
+          for (let h = 0; h < q.length && ok && count <= maxWing; h++) {
+            const lu = q[h];
+            const nbrs = getTopNeighbors(lu);
+            for (let i = 0; i < nbrs.length; i++) {
+              const lv = nbrs[i];
+              if (wing[lv] !== 0) continue;
+              if ((passages[topBase + lv] & 32) !== 0 || roomMap[topBase + lv] !== -1) {
+                ok = false;
+                break;
+              }
+              wing[lv] = 1;
+              q.push(lv);
+              count++;
+              if (count > maxWing) {
+                ok = false;
+                break;
+              }
+            }
+          }
+          if (!ok || MN - count < targetPerGap + 2) continue;
+          let exits = 0;
+          for (let lu = 0; lu < MN; lu++) {
+            if (wing[lu] === 0) continue;
+            const nbrs = getTopNeighbors(lu);
+            for (let i = 0; i < nbrs.length; i++) {
+              if (wing[nbrs[i]] === 0) exits++;
+            }
+          }
+          if (exits === 1 && count < bestCount) {
+            bestCount = count;
+            bestWing = wing;
+          }
+        }
+        return bestWing;
+      }
+
+      return null;
+    };
+
+    const wingRoot = collectExitWing();
+    if (wingRoot) {
+      for (let lu = 0; lu < MN; lu++) {
+        if (wingRoot[lu] !== 0) protectedExitWing[topBase + lu] = 1;
+      }
+      hasProtectedWing = true;
+    }
+  }
+
+  for (let z = 0; z < K - 1; z++) {
+    const gapX: number[] = [];
+    const gapY: number[] = [];
+
+    // Pass 1: Mandatory connectivity ladders for any disconnected components across z <-> z+1
+    const connCands: Array<{ u: number; v: number; x: number; y: number; score: number }> = [];
+    for (let y = 0; y < N; y++) {
+      for (let x = 0; x < M; x++) {
+        const u = z * MN + y * M + x;
+        const v = u + MN;
+        if (uf.find(u) === uf.find(v)) continue;
+        const wingPen = protectedExitWing[v] !== 0 ? 500 : 0;
+        connCands.push({ u, v, x, y, score: scoreCandidate(u, v, x, y, z, gapX, gapY) - wingPen });
+      }
+    }
+    connCands.sort((a, b) => b.score - a.score);
+    for (let i = 0; i < connCands.length; i++) {
+      const c = connCands[i];
+      if (uf.union(c.u, c.v)) {
+        openDirEdge(passages, c.u, c.v, 16, 32);
+        usedLadderCell[c.u] = 1;
+        usedLadderCell[c.v] = 1;
+        placedX.push(c.x);
+        placedY.push(c.y);
+        placedZ.push(z);
+        gapX.push(c.x);
+        gapY.push(c.y);
+      }
+    }
+
+    // Pass 2: Extra farthest-point-sampled ladders up to targetPerGap
+    while (gapX.length < targetPerGap) {
+      let bestU = -1;
+      let bestV = -1;
+      let bestX = 0;
+      let bestY = 0;
+      let bestScore = -Infinity;
+
+      for (let y = 0; y < N; y++) {
+        for (let x = 0; x < M; x++) {
+          const u = z * MN + y * M + x;
+          const v = u + MN;
+          if ((passages[u] & 16) !== 0) continue;
+          if (roomMap[u] !== -1 && roomMap[u] === roomMap[v]) continue;
+          if (usedLadderCell[u] !== 0 || usedLadderCell[v] !== 0) continue;
+          if (protectedExitWing[v] !== 0) continue;
+          if (u === startIdx || v === startIdx || u === endIdx || v === endIdx) continue;
+          const sc = scoreCandidate(u, v, x, y, z, gapX, gapY);
+          if (sc > bestScore) {
+            bestScore = sc;
+            bestU = u;
+            bestV = v;
+            bestX = x;
+            bestY = y;
+          }
+        }
+      }
+
+      if (bestU === -1) break;
+      openDirEdge(passages, bestU, bestV, 16, 32);
+      usedLadderCell[bestU] = 1;
+      usedLadderCell[bestV] = 1;
+      placedX.push(bestX);
+      placedY.push(bestY);
+      placedZ.push(z);
+      gapX.push(bestX);
+      gapY.push(bestY);
+    }
+  }
+
+  return hasProtectedWing ? protectedExitWing : null;
+}
+
+/**
+ * Optimizes dead-end length via a fast O(V), bridge-preserving pipeline:
+ *   1. Prune all short dead-end stubs (< minLen) into a `removed` pool (keeps core tree clean).
+ *   2. Reabsorb `removed` cells via Tip-Extension & 2-cell parallel Detour Splices
+ *      (a - b  ==>  a - v1 - v2 - b): 0 cycles, 0 new dead ends, 0 new junctions!
+ *   3. Exact Long-Branch Splitter: find adjacent non-connected pairs (a, b) along long
+ *      deg===2 corridors (distance >= minLen+1) and flip (a, a_next) -> (a, b), creating
+ *      new dead-end branches of exact length >= minLen with 0 cycles & 0 short stubs!
+ *   4. Re-absorb more `removed` cells onto newly created long tips & splices.
+ *   5. Reconnect any residual isolated `removed` cells safely:
+ *      tip-extension -> same-branch 2-edge corner (0 dead ends, preserves spine bridges)
+ *      -> room attachment / minimal fallback (always guarantees 100% connectivity).
+ */
+function eliminateShortDeadEnds(
+  config: MazeConfig,
+  passages: Uint8Array,
+  roomMap: Int16Array,
+  startIdx: number,
+  endIdx: number,
+  minLen: number,
+  rng: () => number,
+  protectedCells?: Uint8Array | null,
+): void {
+  if (minLen <= 0) return;
+  const { M, N, K } = config;
+  const MN = M * N;
+  const total = MN * K;
+
+  const openE = (u: number, v: number): void => {
+    const d = v - u;
+    const b = d === 1 ? 1 : d === -1 ? 2 : d === M ? 4 : d === -M ? 8 : d === MN ? 16 : 32;
+    const o = d === 1 ? 2 : d === -1 ? 1 : d === M ? 8 : d === -M ? 4 : d === MN ? 32 : 16;
+    passages[u] |= b;
+    passages[v] |= o;
+  };
+
+  const closeE = (u: number, v: number): void => {
+    const d = v - u;
+    const b = d === 1 ? 1 : d === -1 ? 2 : d === M ? 4 : d === -M ? 8 : d === MN ? 16 : 32;
+    const o = d === 1 ? 2 : d === -1 ? 1 : d === M ? 8 : d === -M ? 4 : d === MN ? 32 : 16;
+    passages[u] &= ~b;
+    passages[v] &= ~o;
+  };
+
+  const hasE = (u: number, v: number): boolean => {
+    const d = v - u;
+    const b = d === 1 ? 1 : d === -1 ? 2 : d === M ? 4 : d === -M ? 8 : d === MN ? 16 : 32;
+    return (passages[u] & b) !== 0;
+  };
+
+  const findOpen = (u: number, excl: number): number => {
+    const mk = passages[u];
+    const z = Math.floor(u / MN);
+    const rem = u - z * MN;
+    const y = Math.floor(rem / M);
+    const x = rem - y * M;
+    if ((mk & 1) !== 0 && x + 1 < M && u + 1 !== excl) return u + 1;
+    if ((mk & 2) !== 0 && x > 0 && u - 1 !== excl) return u - 1;
+    if ((mk & 4) !== 0 && y + 1 < N && u + M !== excl) return u + M;
+    if ((mk & 8) !== 0 && y > 0 && u - M !== excl) return u - M;
+    if ((mk & 16) !== 0 && z + 1 < K && u + MN !== excl) return u + MN;
+    if ((mk & 32) !== 0 && z > 0 && u - MN !== excl) return u - MN;
+    return -1;
+  };
+
+  const getNeighbors = (u: number, out: number[]): number => {
+    out.length = 0;
+    const z = Math.floor(u / MN);
+    const rem = u - z * MN;
+    const y = Math.floor(rem / M);
+    const x = rem - y * M;
+    // Strictly horizontal neighbors so dead-end optimization never adds extra vertical ladders
+    if (x + 1 < M) out.push(u + 1);
+    if (x > 0) out.push(u - 1);
+    if (y + 1 < N) out.push(u + M);
+    if (y > 0) out.push(u - M);
+    return out.length;
+  };
+
+  // Protect entrance, exit, room cells, vertical ladders, and any reserved exit wing
+  const isProtected = (u: number): boolean =>
+    u === startIdx ||
+    u === endIdx ||
+    roomMap[u] !== -1 ||
+    (passages[u] & 48) !== 0 ||
+    (protectedCells !== undefined && protectedCells !== null && protectedCells[u] !== 0);
+
+  const nbrBuf: number[] = [];
+
+  // 1. Iteratively prune ALL short dead-end stubs (< minLen) into `removed`
+  const removed = new Uint8Array(total);
+  const pruneQueue: number[] = [];
+  const tryEnqueueTip = (u: number) => {
+    if (removed[u] !== 0 || isProtected(u)) return;
+    if (popcount6(passages[u]) === 1) pruneQueue.push(u);
+  };
+  for (let u = 0; u < total; u++) tryEnqueueTip(u);
+
+  const branchBuf: number[] = [];
+  while (pruneQueue.length > 0) {
+    const tip = pruneQueue.pop()!;
+    if (removed[tip] !== 0 || isProtected(tip)) continue;
+    if (popcount6(passages[tip]) !== 1) continue;
+
+    branchBuf.length = 0;
+    branchBuf.push(tip);
+    let prev = tip;
+    let cur = findOpen(tip, -1);
+
+    while (cur !== -1 && branchBuf.length < minLen) {
+      if (isProtected(cur)) break;
+      const cd = popcount6(passages[cur]);
+      if (cd >= 3 || cd <= 1) break;
+      branchBuf.push(cur);
+      const nxt = findOpen(cur, prev);
+      prev = cur;
+      cur = nxt;
+    }
+
+    if (branchBuf.length >= minLen) continue;
+    for (let i = 0; i < branchBuf.length - 1; i++) {
+      closeE(branchBuf[i], branchBuf[i + 1]);
+    }
+    if (cur !== -1) closeE(branchBuf[branchBuf.length - 1], cur);
+    for (let i = 0; i < branchBuf.length; i++) {
+      removed[branchBuf[i]] = 1;
+    }
+    if (cur !== -1) tryEnqueueTip(cur);
+  }
+
+  // Helper: 0-cycle, 0-short-dead-end horizontal absorption via Tip-Extension & 2-Cell Detour Splice
+  const orthos = [1, -1, M, -M];
+  const absorbPairsAndTips = (maxPasses: number) => {
+    let changed = true;
+    for (let pass = 0; pass < maxPasses && changed; pass++) {
+      changed = false;
+
+      // Tip-Extension: lengthens existing dead-end tips without adding junctions, ladders, or cycles
+      for (let u = 0; u < total; u++) {
+        if (removed[u] === 0) continue;
+        getNeighbors(u, nbrBuf);
+        for (let i = 0; i < nbrBuf.length; i++) {
+          const a = nbrBuf[i];
+          if (
+            removed[a] === 0 &&
+            !isProtected(a) &&
+            popcount6(passages[a]) === 1
+          ) {
+            openE(a, u);
+            removed[u] = 0;
+            changed = true;
+            break;
+          }
+        }
+      }
+
+      // 2-Cell Parallel Horizontal Detour Splice: (a - b) => (a - v1 - v2 - b)
+      for (let v1 = 0; v1 < total; v1++) {
+        if (removed[v1] === 0) continue;
+        const z1 = Math.floor(v1 / MN);
+        const r1 = v1 - z1 * MN;
+        const y1 = Math.floor(r1 / M);
+        const x1 = r1 - y1 * M;
+        let done = false;
+
+        for (let dvi = 0; dvi < 2; dvi++) {
+          const dv = dvi === 0 ? 1 : M;
+          if (dv === 1 && x1 + 1 >= M) continue;
+          if (dv === M && y1 + 1 >= N) continue;
+          const v2 = v1 + dv;
+          if (removed[v2] === 0) continue;
+
+          for (let dai = 0; dai < 4; dai++) {
+            const da = orthos[dai];
+            if (da === dv || da === -dv) continue;
+            if (da === 1 && x1 + 1 >= M) continue;
+            if (da === -1 && x1 === 0) continue;
+            if (da === M && y1 + 1 >= N) continue;
+            if (da === -M && y1 === 0) continue;
+            const a = v1 + da;
+            const b = v2 + da;
+            if (removed[a] !== 0 || removed[b] !== 0) continue;
+            if (roomMap[a] !== -1 && roomMap[a] === roomMap[b]) continue;
+            if (!hasE(a, b)) continue;
+
+            closeE(a, b);
+            openE(a, v1);
+            openE(v1, v2);
+            openE(v2, b);
+            removed[v1] = 0;
+            removed[v2] = 0;
+            changed = true;
+            done = true;
+            break;
+          }
+          if (done) break;
+        }
+      }
+    }
+  };
+
+  absorbPairsAndTips(40);
+
+  // 2. Compute target junction count so the maze stays genuinely branched and interesting
+  let corridorCells = 0;
+  let curJunc = 0;
+  for (let u = 0; u < total; u++) {
+    if (roomMap[u] === -1) corridorCells++;
+    if (removed[u] === 0 && roomMap[u] === -1 && popcount6(passages[u]) >= 3) curJunc++;
+  }
+  const minSpine = (M - 1) + (N - 1) + (K - 1);
+  const baseMinJunc = Math.max(2, Math.round(Math.sqrt(corridorCells) / 2));
+  const targetJunc = Math.max(
+    baseMinJunc,
+    Math.min(
+      Math.round(baseMinJunc * 1.45),
+      Math.max(baseMinJunc, Math.floor((corridorCells - minSpine) / Math.max(1, minLen + 1))),
+      500,
+    ),
+  );
+
+  // 3. Exact Long-Branch Splitter: create new dead-end branches of length >= minLen
+  //    with ZERO cycles and ZERO short dead ends!
+  const maxSpan = Math.max(minLen + 6, Math.min(minLen * 3, Math.floor(minLen * 2.5) + 4));
+  const maxSplitRounds = total > 8000 ? 6 : 8;
+  const segId = new Int32Array(total);
+  const segPos = new Int32Array(total);
+
+  for (let round = 0; round < maxSplitRounds && curJunc < targetJunc; round++) {
+    segId.fill(-1);
+    segPos.fill(-1);
+    const segCells: number[][] = [];
+    const segTipStart: boolean[] = [];
+    const segTipEnd: boolean[] = [];
+
+    for (let u = 0; u < total; u++) {
+      if (removed[u] !== 0 || roomMap[u] !== -1 || u === startIdx || u === endIdx) continue;
+      if (popcount6(passages[u]) !== 2 || segId[u] !== -1) continue;
+
+      const s = segCells.length;
+      const forward: number[] = [];
+      const backward: number[] = [];
+      const n1 = findOpen(u, -1);
+      const n2 = findOpen(u, n1);
+
+      let prev = u;
+      let cur = n1;
+      while (
+        cur !== -1 &&
+        removed[cur] === 0 &&
+        roomMap[cur] === -1 &&
+        cur !== startIdx &&
+        cur !== endIdx &&
+        popcount6(passages[cur]) === 2 &&
+        segId[cur] === -1
+      ) {
+        forward.push(cur);
+        const nxt = findOpen(cur, prev);
+        prev = cur;
+        cur = nxt;
+      }
+      const endIsTip = cur !== -1 && roomMap[cur] === -1 && cur !== startIdx && cur !== endIdx && popcount6(passages[cur]) === 1;
+
+      prev = u;
+      cur = n2;
+      while (
+        cur !== -1 &&
+        removed[cur] === 0 &&
+        roomMap[cur] === -1 &&
+        cur !== startIdx &&
+        cur !== endIdx &&
+        popcount6(passages[cur]) === 2 &&
+        segId[cur] === -1
+      ) {
+        backward.push(cur);
+        const nxt = findOpen(cur, prev);
+        prev = cur;
+        cur = nxt;
+      }
+      const startIsTip = cur !== -1 && roomMap[cur] === -1 && cur !== startIdx && cur !== endIdx && popcount6(passages[cur]) === 1;
+
+      backward.reverse();
+      const arr = backward.concat(u, forward);
+      if (arr.length < minLen + 2) continue;
+
+      segCells.push(arr);
+      segTipStart.push(startIsTip);
+      segTipEnd.push(endIsTip);
+      for (let i = 0; i < arr.length; i++) {
+        segId[arr[i]] = s;
+        segPos[arr[i]] = i;
+      }
+    }
+
+    if (segCells.length === 0) break;
+    const order = segCells.map((_, i) => i);
+    order.sort((a, b) => segCells[b].length - segCells[a].length);
+
+    let splitsThisRound = 0;
+    const usedSegCell = new Uint8Array(total);
+    // Gradually relax maxSpan in later rounds so remaining long segments can also split
+    const roundMaxSpan = round < 2 ? maxSpan : Math.max(maxSpan, minLen * (round + 3));
+
+    for (let oi = 0; oi < order.length && curJunc < targetJunc; oi++) {
+      const s = order[oi];
+      const arr = segCells[s];
+      const lo = segTipStart[s] ? minLen : 0;
+      const hi = segTipEnd[s] ? arr.length - 1 - minLen : arr.length - 1;
+      if (hi - lo < minLen + 1) continue;
+
+      const stepStart = lo + (round === 0 ? Math.floor(rng() * Math.min(3, Math.max(1, hi - lo - minLen))) : 0);
+      let i = stepStart;
+      while (i <= hi - minLen - 1 && curJunc < targetJunc) {
+        const a = arr[i];
+        if (usedSegCell[a] !== 0 || popcount6(passages[a]) !== 2) {
+          i++;
+          continue;
+        }
+        getNeighbors(a, nbrBuf);
+        // Find best (shortest >= minLen + 1) forward partner `b` in the same segment
+        let bestJ = -1;
+        let bestB = -1;
+        for (let ni = 0; ni < nbrBuf.length; ni++) {
+          const b = nbrBuf[ni];
+          if (segId[b] !== s || usedSegCell[b] !== 0 || hasE(a, b) || popcount6(passages[b]) !== 2) continue;
+          const j = segPos[b];
+          const span = j - i;
+          if (span < minLen + 1 || j > hi || span > roundMaxSpan) continue;
+          if (bestJ === -1 || j < bestJ) {
+            bestJ = j;
+            bestB = b;
+          }
+        }
+
+        if (bestB !== -1) {
+          let intact = true;
+          for (let k = i + 1; k < bestJ; k++) {
+            const c = arr[k];
+            if (usedSegCell[c] !== 0 || popcount6(passages[c]) !== 2) {
+              intact = false;
+              break;
+            }
+          }
+          if (intact) {
+            const aNext = arr[i + 1];
+            openE(a, bestB);
+            closeE(a, aNext);
+            for (let k = i; k <= bestJ; k++) usedSegCell[arr[k]] = 1;
+            curJunc++;
+            splitsThisRound++;
+            i = bestJ + 2;
+            continue;
+          }
+        }
+        i++;
+      }
+    }
+
+    if (splitsThisRound === 0) break;
+    // Newly created tips let even more pruned cells absorb cleanly with 0 cycles!
+    absorbPairsAndTips(12);
+  }
+
+  // Final tip/pair absorption pass
+  absorbPairsAndTips(20);
+
+  // 4. Reconnect any residual isolated `removed` cells so 100% connectivity is guaranteed!
+  let hasRemoved = false;
+  for (let u = 0; u < total; u++) {
+    if (removed[u] !== 0) {
+      hasRemoved = true;
+      break;
+    }
+  }
+  if (!hasRemoved) return;
+
+  // Build spine & branchRoot map on the connected core so corner merges never bypass path bridges
+  const { parent: spineParent } = computeDistancesAndParent(startIdx, config, passages);
+  const onSpine = new Uint8Array(total);
+  const branchRoot = new Int32Array(total).fill(-1);
+  if (spineParent[endIdx] !== -1) {
+    let cur = endIdx;
+    while (cur !== -1) {
+      onSpine[cur] = 1;
+      branchRoot[cur] = cur;
+      if (cur === startIdx) break;
+      cur = spineParent[cur];
+    }
+    const q = new Int32Array(total);
+    let qh = 0;
+    let qt = 0;
+    for (let i = 0; i < total; i++) {
+      if (onSpine[i] === 1) q[qt++] = i;
+    }
+    while (qh < qt) {
+      const u = q[qh++];
+      const br = branchRoot[u];
+      const mk = passages[u];
+      const z = Math.floor(u / MN);
+      const rem = u - z * MN;
+      const y = Math.floor(rem / M);
+      const x = rem - y * M;
+      const tryPush = (v: number) => {
+        if (branchRoot[v] !== -1 || removed[v] !== 0) return;
+        branchRoot[v] = br;
+        q[qt++] = v;
+      };
+      if ((mk & 1) !== 0 && x + 1 < M) tryPush(u + 1);
+      if ((mk & 2) !== 0 && x > 0) tryPush(u - 1);
+      if ((mk & 4) !== 0 && y + 1 < N) tryPush(u + M);
+      if ((mk & 8) !== 0 && y > 0) tryPush(u - M);
+      if ((mk & 16) !== 0 && z + 1 < K) tryPush(u + MN);
+      if ((mk & 32) !== 0 && z > 0) tryPush(u - MN);
+    }
+  }
+
+  // Helper: check if raising deg(w) from 2->3 would split a nearby dead-end arm below minLen
+  const armTooShortFrom = (w: number): boolean => {
+    if (popcount6(passages[w]) !== 2) return false;
+    const n1 = findOpen(w, -1);
+    const n2 = findOpen(w, n1);
+    const check = (firstV: number): boolean => {
+      let prev = w;
+      let cur = firstV;
+      for (let step = 1; step < minLen; step++) {
+        if (cur === -1 || cur === startIdx || cur === endIdx || roomMap[cur] !== -1) return false;
+        const d = popcount6(passages[cur]);
+        if (d === 1) return true;
+        if (d >= 3) return false;
+        const nxt = findOpen(cur, prev);
+        prev = cur;
+        cur = nxt;
+      }
+      return false;
+    };
+    return check(n1) || check(n2);
+  };
+
+  let progress = true;
+  while (progress) {
+    progress = false;
+
+    for (let u = 0; u < total; u++) {
+      if (removed[u] === 0) continue;
+      getNeighbors(u, nbrBuf);
+
+      // Priority 4a: Tip-extension
+      let attached = false;
+      for (let i = 0; i < nbrBuf.length; i++) {
+        const a = nbrBuf[i];
+        if (
+          removed[a] === 0 &&
+          a !== startIdx &&
+          a !== endIdx &&
+          roomMap[a] === -1 &&
+          popcount6(passages[a]) === 1
+        ) {
+          openE(a, u);
+          removed[u] = 0;
+          if (branchRoot[a] !== -1) branchRoot[u] = branchRoot[a];
+          attached = true;
+          progress = true;
+          break;
+        }
+      }
+      if (attached) continue;
+
+      // Priority 4b: Same-branch or same-room 2-edge corner (creates 0 dead ends, keeps all spine bridges intact!)
+      let cornerA = -1;
+      let cornerB = -1;
+      for (let i = 0; i < nbrBuf.length && cornerA === -1; i++) {
+        const a = nbrBuf[i];
+        if (removed[a] !== 0) continue;
+        const aRoom = roomMap[a];
+        if (aRoom === -1 && (onSpine[a] !== 0 || branchRoot[a] === -1 || armTooShortFrom(a))) continue;
+        for (let j = i + 1; j < nbrBuf.length; j++) {
+          const b = nbrBuf[j];
+          if (removed[b] !== 0) continue;
+          const bRoom = roomMap[b];
+          const sameRoom = aRoom !== -1 && aRoom === bRoom;
+          const sameSideBranch =
+            aRoom === -1 &&
+            bRoom === -1 &&
+            onSpine[b] === 0 &&
+            branchRoot[b] === branchRoot[a] &&
+            !armTooShortFrom(b);
+          if (sameRoom || sameSideBranch) {
+            cornerA = a;
+            cornerB = b;
+            break;
+          }
+        }
+      }
+      if (cornerA !== -1 && cornerB !== -1) {
+        openE(u, cornerA);
+        openE(u, cornerB);
+        removed[u] = 0;
+        if (branchRoot[cornerA] !== -1) branchRoot[u] = branchRoot[cornerA];
+        progress = true;
+        continue;
+      }
+
+      // Helper: immediately extend a newly created tip into adjacent removed cells
+      // so a small pocket forms ONE longer stub rather than multiple 1-cell stubs.
+      const extendChainFrom = (startTip: number) => {
+        let curTip = startTip;
+        const localNbr: number[] = [];
+        for (let steps = 0; steps < minLen * 2; steps++) {
+          getNeighbors(curTip, localNbr);
+          let nextCell = -1;
+          for (let li = 0; li < localNbr.length; li++) {
+            const cand = localNbr[li];
+            if (removed[cand] !== 0) {
+              nextCell = cand;
+              break;
+            }
+          }
+          if (nextCell === -1) break;
+          openE(curTip, nextCell);
+          removed[nextCell] = 0;
+          if (branchRoot[curTip] !== -1) branchRoot[nextCell] = branchRoot[curTip];
+          curTip = nextCell;
+        }
+      };
+
+      // Priority 4c: Attach to a room cell (then extend chain if neighbors are removed)
+      for (let i = 0; i < nbrBuf.length; i++) {
+        const a = nbrBuf[i];
+        if (removed[a] === 0 && roomMap[a] !== -1) {
+          openE(a, u);
+          removed[u] = 0;
+          if (branchRoot[a] !== -1) branchRoot[u] = branchRoot[a];
+          extendChainFrom(u);
+          attached = true;
+          progress = true;
+          break;
+        }
+      }
+      if (attached) continue;
+
+      // Priority 4d: Last-resort single-edge reconnect + immediate chain extension
+      for (let i = 0; i < nbrBuf.length; i++) {
+        const a = nbrBuf[i];
+        if (removed[a] === 0) {
+          if (armTooShortFrom(a) && i + 1 < nbrBuf.length) continue;
+          openE(a, u);
+          removed[u] = 0;
+          if (branchRoot[a] !== -1) branchRoot[u] = branchRoot[a];
+          extendChainFrom(u);
+          progress = true;
+          break;
+        }
+      }
+    }
   }
 }
 
@@ -223,7 +1214,8 @@ function placeDoorsAndKeys(
   roomMap: Int16Array,
   entrance: CellCoord,
   exit: CellCoord,
-  rng: () => number,
+  doorsRng: () => number,
+  keysRng: () => number,
   warnings: string[],
 ): { doors: DoorData[]; doorByEdge: Record<string, string>; keys: KeyData[]; keyByCell: Record<number, string> } {
   const { M, N, K } = config;
@@ -240,6 +1232,11 @@ function placeDoorsAndKeys(
   if (total < 4) {
     return { doors, doorByEdge, keys, keyByCell };
   }
+
+  // Analyze 3D dead-end lengths up front so keys strongly prefer far ends of long dead ends
+  const deadEndInfo = analyzeDeadEnds(config, passages, roomMap, startIdx, endIdx);
+  const deadEndLen = deadEndInfo.deadEndLen;
+  const minDeadTarget = config.minDeadEndLength;
 
   // 1. Strictly restrict ALL doors (ordinary & locked) to 3D graph bridge edges
   const bridgeSet = findBridgeEdges(config, passages);
@@ -288,12 +1285,13 @@ function placeDoorsAndKeys(
   for (let z = 0; z < K; z++) {
     const bucket = bridgesByZ[z];
     for (let i = bucket.length - 1; i > 0; i--) {
-      const j = Math.floor(rng() * (i + 1));
+      const j = Math.floor(doorsRng() * (i + 1));
       const tmp = bucket[i];
       bucket[i] = bucket[j];
       bucket[j] = tmp;
     }
   }
+  const rng = keysRng;
 
   // Full unlocked distance field + parent tree from entrance
   const { dist: distFromStart, parent: parentFromStart, maxDist } = computeDistancesAndParent(
@@ -351,23 +1349,55 @@ function placeDoorsAndKeys(
     return true;
   };
 
-  // Pass 0: prioritize spaced bridge doors along the entrance -> exit path
-  // so exit can be strictly gated by locked doors for any keyPercent > 0
+  // Pass 0: prioritize spaced bridge doors along the entrance -> exit path,
+  // skipping near-entrance bridges when farther path bridges exist so early keys
+  // can be placed in genuinely distant spots / dead ends instead of right next to spawn.
+  const minPreferredDist = Math.min(
+    Math.max(4, Math.floor(maxDist * 0.35)),
+    Math.max(1, maxDist - 1),
+  );
+  const minFirstPathDoorDist = Math.min(
+    Math.max(4, Math.floor(maxDist * 0.30)),
+    Math.max(1, maxDist - 2),
+  );
+  const earlyPathEdges = new Set<string>();
+
   if (pathBridgeCandidates.length > 0) {
+    const farPathBridges: string[] = [];
+    for (let i = 0; i < pathBridgeCandidates.length; i++) {
+      const ek = pathBridgeCandidates[i];
+      const { x, y, z, axis } = getEdgeDoorInfo(ek);
+      const i1 = cellIndex(x, y, z, M, N);
+      const i2 = axis === 'x' ? i1 + 1 : i1 + M;
+      if (Math.min(distFromStart[i1], distFromStart[i2]) >= minFirstPathDoorDist) {
+        farPathBridges.push(ek);
+      } else {
+        earlyPathEdges.add(ek);
+      }
+    }
+    const pathPool = farPathBridges.length > 0 ? farPathBridges : pathBridgeCandidates;
+    if (farPathBridges.length === 0) earlyPathEdges.clear();
+
     const desiredPathDoors = config.keyPercent > 0
-      ? Math.min(pathBridgeCandidates.length, Math.max(1, Math.min(targetDoors, Math.ceil(targetDoors * 0.5))))
-      : Math.min(pathBridgeCandidates.length, Math.max(1, Math.ceil(targetDoors * 0.25)));
+      ? Math.min(pathPool.length, Math.max(1, Math.min(targetDoors, Math.ceil(targetDoors * 0.5))))
+      : Math.min(pathPool.length, Math.max(1, Math.ceil(targetDoors * 0.25)));
     for (let k = 0; k < desiredPathDoors && doors.length < targetDoors; k++) {
       const idx = Math.min(
-        pathBridgeCandidates.length - 1,
-        Math.floor(((k + 0.5) / desiredPathDoors) * pathBridgeCandidates.length),
+        pathPool.length - 1,
+        Math.floor(((k + 0.5) / desiredPathDoors) * pathPool.length),
       );
-      tryAddDoor(pathBridgeCandidates[idx], false);
+      tryAddDoor(pathPool[idx], false);
     }
     // Ensure at least 1 path bridge door if spacing hit an adjacent-cell conflict
     if (config.keyPercent > 0 && doors.length === 0) {
-      for (let i = pathBridgeCandidates.length - 1; i >= 0; i--) {
-        if (tryAddDoor(pathBridgeCandidates[i], false)) break;
+      for (let i = pathPool.length - 1; i >= 0; i--) {
+        if (tryAddDoor(pathPool[i], false)) break;
+      }
+      if (doors.length === 0 && pathPool !== pathBridgeCandidates) {
+        earlyPathEdges.clear();
+        for (let i = pathBridgeCandidates.length - 1; i >= 0; i--) {
+          if (tryAddDoor(pathBridgeCandidates[i], false)) break;
+        }
       }
     }
   }
@@ -390,6 +1420,7 @@ function placeDoorsAndKeys(
         while (cur < bucket.length && attempts < maxAttempts) {
           const ek = bucket[cur++];
           attempts++;
+          if (earlyPathEdges.has(ek)) continue;
           if (tryAddDoor(ek, requireRoomBoundary)) {
             madeProgress = true;
             break;
@@ -559,6 +1590,7 @@ function placeDoorsAndKeys(
   const compBestCell = new Int32Array(numComps).fill(-1);
   const compBestScore = new Float64Array(numComps).fill(-Infinity);
   const compHasDeadEnd = new Uint8Array(numComps);
+  const compMaxDeadEndLen = new Int32Array(numComps);
   const compRepX = new Float32Array(numComps);
   const compRepY = new Float32Array(numComps);
   const compRepZ = new Float32Array(numComps);
@@ -577,9 +1609,19 @@ function placeDoorsAndKeys(
       ((mask & 8) !== 0 ? 1 : 0) +
       ((mask & 16) !== 0 ? 1 : 0) +
       ((mask & 32) !== 0 ? 1 : 0);
+    const dl = deadEndLen[u];
     if (deg === 1) compHasDeadEnd[c] = 1;
+    if (dl > compMaxDeadEndLen[c]) compMaxDeadEndLen[c] = dl;
     const doorAdjPenalty = doorIdxAtCell[u] !== -1 ? -4 : 0;
-    const score = (deg === 1 ? 8 : deg === 2 ? 2 : 0) + d * 0.4 + doorAdjPenalty + rng() * 1.5;
+    const deadPref =
+      dl > 0 && minDeadTarget > 0 && dl >= minDeadTarget
+        ? 22 + Math.min(dl, 40) * 0.4
+        : deg === 1
+          ? 8
+          : deg === 2
+            ? 2
+            : 0;
+    const score = deadPref + d * 0.4 + doorAdjPenalty + rng() * 1.5;
     if (score > compBestScore[c]) {
       compBestScore[c] = score;
       compBestCell[c] = u;
@@ -592,10 +1634,21 @@ function placeDoorsAndKeys(
   }
   const compCells = new Int32Array(compOffset[numComps]);
   const compWrite = new Int32Array(compOffset.subarray(0, numComps));
+  // Index ALL dead-end tip cells per component so large components never miss a long dead end during sampling
+  const compTipCells: number[][] = Array.from({ length: numComps }, () => []);
   for (let u = 0; u < total; u++) {
     if (u === startIdx || u === endIdx) continue;
     const c = compOf[u];
     compCells[compWrite[c]++] = u;
+    const mk = passages[u];
+    const deg =
+      ((mk & 1) !== 0 ? 1 : 0) +
+      ((mk & 2) !== 0 ? 1 : 0) +
+      ((mk & 4) !== 0 ? 1 : 0) +
+      ((mk & 8) !== 0 ? 1 : 0) +
+      ((mk & 16) !== 0 ? 1 : 0) +
+      ((mk & 32) !== 0 ? 1 : 0);
+    if (deg === 1) compTipCells[c].push(u);
   }
 
   const compFreeCount = new Int32Array(compCounts);
@@ -654,21 +1707,76 @@ function placeDoorsAndKeys(
     return bestZ;
   };
 
-  const assignKeyCompAndZ = (lid: number, c: number): number => {
-    const z = pickBestZInComp(c);
-    keyCompOfLock[lid] = c;
-    keyZOfLock[lid] = z;
-    compFreeCount[c]--;
-    if (z >= 0) {
-      compZFree[c * K + z]--;
-      usedPerZ[z]++;
+  // Reference-counted maze-BFS radius around every placed key so no two keys
+  // are ever placed closer than minDeadTarget steps along the maze graph.
+  const keyBlockCount = new Int16Array(total);
+  const radiusVis = new Int32Array(total);
+  const radiusDist = new Int32Array(total);
+  const radiusQueue = new Int32Array(total);
+  const placedKeyCell = new Int32Array(targetLocks).fill(-1);
+  const placedKeyX = new Int32Array(targetLocks);
+  const placedKeyY = new Int32Array(targetLocks);
+  const placedKeyZ = new Int32Array(targetLocks);
+  let radiusStamp = 0;
+
+  const updateKeyRadius = (center: number, delta: number): void => {
+    if (center < 0) return;
+    keyBlockCount[center] += delta;
+    const maxDepth = minDeadTarget - 1;
+    if (maxDepth <= 0) return;
+    radiusStamp++;
+    radiusVis[center] = radiusStamp;
+    radiusDist[center] = 0;
+    let qh = 0;
+    let qt = 0;
+    radiusQueue[qt++] = center;
+    while (qh < qt) {
+      const u = radiusQueue[qh++];
+      const nd = radiusDist[u] + 1;
+      if (nd > maxDepth) continue;
+      const z = Math.floor(u / MN);
+      const rem = u - z * MN;
+      const y = Math.floor(rem / M);
+      const x = rem - y * M;
+      const mk = passages[u];
+      const push = (v: number) => {
+        if (radiusVis[v] === radiusStamp) return;
+        radiusVis[v] = radiusStamp;
+        radiusDist[v] = nd;
+        keyBlockCount[v] += delta;
+        radiusQueue[qt++] = v;
+      };
+      if ((mk & 1) !== 0 && x + 1 < M) push(u + 1);
+      if ((mk & 2) !== 0 && x > 0) push(u - 1);
+      if ((mk & 4) !== 0 && y + 1 < N) push(u + M);
+      if ((mk & 8) !== 0 && y > 0) push(u - M);
+      if ((mk & 16) !== 0 && z + 1 < K) push(u + MN);
+      if ((mk & 32) !== 0 && z > 0) push(u - MN);
     }
-    return z;
   };
 
-  const releaseKeyCompAndZ = (lid: number): void => {
+  const assignKeyCell = (lid: number, c: number, cell: number): void => {
+    const z = Math.floor(cell / MN);
+    const rem = cell - z * MN;
+    const y = Math.floor(rem / M);
+    const x = rem - y * M;
+    keyCompOfLock[lid] = c;
+    keyZOfLock[lid] = z;
+    placedKeyCell[lid] = cell;
+    placedKeyX[lid] = x;
+    placedKeyY[lid] = y;
+    placedKeyZ[lid] = z;
+    compFreeCount[c]--;
+    compZFree[c * K + z]--;
+    usedPerZ[z]++;
+    updateKeyRadius(cell, 1);
+  };
+
+  const releaseKeyCell = (lid: number): void => {
     const c = keyCompOfLock[lid];
     const z = keyZOfLock[lid];
+    const cell = placedKeyCell[lid];
+    if (cell >= 0) updateKeyRadius(cell, -1);
     if (c >= 0) compFreeCount[c]++;
     if (c >= 0 && z >= 0) {
       compZFree[c * K + z]++;
@@ -676,6 +1784,7 @@ function placeDoorsAndKeys(
     }
     keyCompOfLock[lid] = -1;
     keyZOfLock[lid] = -1;
+    placedKeyCell[lid] = -1;
   };
 
   const visComp = new Int32Array(numComps);
@@ -771,10 +1880,6 @@ function placeDoorsAndKeys(
   };
 
   const maxDistDenom = Math.max(1, maxDist);
-  const minPreferredDist = Math.min(
-    Math.max(4, Math.floor(maxDist * 0.35)),
-    Math.max(1, maxDist - 1),
-  );
 
   const scoreComponentForKey = (
     c: number,
@@ -783,9 +1888,15 @@ function placeDoorsAndKeys(
     segmentBoostComp: number,
   ): number => {
     const dMax = compMaxDist[c];
-    const farBonus = dMax >= minPreferredDist ? 10 : 0;
-    const distScore = (dMax / maxDistDenom) * 14;
-    const deadBonus = compHasDeadEnd[c] ? 6 : 0;
+    const farBonus = dMax >= minPreferredDist ? 28 : -42;
+    const distScore = (dMax / maxDistDenom) * 26;
+    const maxDL = compMaxDeadEndLen[c];
+    const deadBonus =
+      minDeadTarget > 0 && maxDL >= minDeadTarget
+        ? 24 + Math.min(maxDL, 40) * 0.4
+        : compHasDeadEnd[c]
+          ? 12 + Math.min(maxDL, 20) * 0.25
+          : 0;
     const sideBonus = preferSideDepth ? Math.min(4, sideDoorCountFromRoot[c]) * 3.5 : 0;
     const segBonus =
       segmentBoostComp !== -1 &&
@@ -814,7 +1925,7 @@ function placeDoorsAndKeys(
       minKeyDist = Math.sqrt(dx * dx + dy * dy + dz * dz);
     }
 
-    // Strong Z-level balancing when K > 1: strongly favor components containing the least-populated Z levels
+    // Z-level balancing when K > 1: spread keys evenly across levels without pulling them into near-entrance pockets
     let zBalanceScore = 0;
     if (K > 1) {
       const bestZ = pickBestZInComp(c);
@@ -824,11 +1935,11 @@ function placeDoorsAndKeys(
           if (usedPerZ[z] < minUsed) minUsed = usedPerZ[z];
         }
         const excess = usedPerZ[bestZ] - minUsed;
-        zBalanceScore = -excess * 26;
+        zBalanceScore = -excess * 18;
       }
     }
 
-    return zBalanceScore + farBonus + distScore + minKeyDist * 1.15 + deadBonus + sideBonus + segBonus + rng() * 3.5;
+    return zBalanceScore + farBonus + distScore + minKeyDist * 1.15 + deadBonus + sideBonus + segBonus + rng() * 3.0;
   };
 
   const getRankedReachableComps = (
@@ -852,6 +1963,123 @@ function placeDoorsAndKeys(
     return list.map((x) => x.c);
   };
 
+  // Picks the highest-scoring cell inside component `c` that strictly respects
+  // the minimum maze-BFS spacing (keyBlockCount[u] === 0).
+  const pickKeyCellInComp = (
+    c: number,
+    dIdx: number,
+    activeCount: number,
+    excludeLid: number,
+  ): number => {
+    const startOff = compOffset[c];
+    const len = compOffset[c + 1] - startOff;
+    if (len <= 0) return -1;
+    const door = doors[dIdx];
+    const sampleLen = Math.min(len, 1000);
+    const tips = compTipCells[c];
+
+    let minPlacedZ = 0;
+    if (K > 1) {
+      minPlacedZ = Infinity;
+      for (let z = 0; z < K; z++) {
+        if (usedPerZ[z] < minPlacedZ) minPlacedZ = usedPerZ[z];
+      }
+    }
+
+    let bestIdx = -1;
+    let bestScore = -Infinity;
+
+    const evalKeyCell = (u: number): void => {
+      if (u === startIdx || u === endIdx || keyBlockCount[u] !== 0) return;
+
+      const z = Math.floor(u / MN);
+      const rem = u - z * MN;
+      const y = Math.floor(rem / M);
+      const x = rem - y * M;
+
+      let minKeyDist = 0;
+      let hasOtherKey = false;
+      let minSq = Infinity;
+      const kStep = activeCount > 70 ? Math.ceil(activeCount / 70) : 1;
+      for (let k = 0; k < activeCount; k += kStep) {
+        if (k === excludeLid || placedKeyCell[k] < 0) continue;
+        hasOtherKey = true;
+        const dx = x - placedKeyX[k];
+        const dy = y - placedKeyY[k];
+        const dz = (z - placedKeyZ[k]) * 2.0;
+        const sq = dx * dx + dy * dy + dz * dz;
+        if (sq < minSq) minSq = sq;
+      }
+      if (hasOtherKey) {
+        minKeyDist = Math.sqrt(minSq);
+      } else {
+        const dx = x - entrance.x;
+        const dy = y - entrance.y;
+        const dz = (z - entrance.z) * 2.0;
+        minKeyDist = Math.sqrt(dx * dx + dy * dy + dz * dz);
+      }
+
+      const mask = passages[u];
+      const deg =
+        ((mask & 1) !== 0 ? 1 : 0) +
+        ((mask & 2) !== 0 ? 1 : 0) +
+        ((mask & 4) !== 0 ? 1 : 0) +
+        ((mask & 8) !== 0 ? 1 : 0) +
+        ((mask & 16) !== 0 ? 1 : 0) +
+        ((mask & 32) !== 0 ? 1 : 0);
+
+      const dStart = distFromStart[u];
+      const farBonus = dStart >= minPreferredDist ? 32 : -40;
+      const distBonus = (dStart / maxDistDenom) * 28;
+      const dl = deadEndLen[u];
+      const deadBonus =
+        dl > 0 && minDeadTarget > 0 && dl >= minDeadTarget
+          ? 34 + Math.min(dl, 40) * 0.5
+          : deg === 1
+            ? 16 + Math.min(dl, 20) * 0.25
+            : deg === 2
+              ? 0
+              : -4;
+
+      const cellDoorIdx = doorIdxAtCell[u];
+      const doorPenalty = cellDoorIdx === dIdx ? -80 : cellDoorIdx !== -1 ? -14 : 0;
+      const ownDoorDist = Math.hypot(x - door.x, y - door.y, (z - door.z) * 2.0);
+      const ownDoorBonus = Math.min(ownDoorDist, 12) * 0.8;
+      const zBalancePenalty = K > 1 ? -(usedPerZ[z] - minPlacedZ) * 20 : 0;
+
+      const score = zBalancePenalty + farBonus + distBonus + deadBonus + ownDoorBonus + minKeyDist * 1.1 + doorPenalty + rng() * 2;
+      if (score > bestScore) {
+        bestScore = score;
+        bestIdx = u;
+      }
+    };
+
+    // Always evaluate EVERY dead-end tip cell in the component first so none are ever skipped
+    for (let ti = 0; ti < tips.length; ti++) {
+      evalKeyCell(tips[ti]);
+    }
+    for (let s = 0; s < sampleLen; s++) {
+      const u = len <= sampleLen
+        ? compCells[startOff + s]
+        : compCells[startOff + Math.floor(rng() * len)];
+      evalKeyCell(u);
+    }
+
+    // If sampling missed every unblocked cell in a large component, do a full scan
+    if (bestIdx === -1 && len > sampleLen) {
+      let found = 0;
+      for (let s = 0; s < len; s++) {
+        const u = compCells[startOff + s];
+        if (u === startIdx || u === endIdx || keyBlockCount[u] !== 0) continue;
+        evalKeyCell(u);
+        found++;
+        if (found >= 64) break;
+      }
+    }
+
+    return bestIdx;
+  };
+
   const lockPathDoor = (dIdx: number, segmentBoostComp: number): boolean => {
     if (doorLockId[dIdx] !== -1 || lockedCount >= targetLocks) return false;
     const ranked = getRankedReachableComps(dIdx, lockedCount, true, segmentBoostComp);
@@ -860,12 +2088,14 @@ function placeDoorsAndKeys(
     const newLockId = lockedCount;
     doorLockId[dIdx] = newLockId;
     doorOfLock[newLockId] = dIdx;
-    const tryLimit = Math.min(ranked.length, 6);
+    const tryLimit = Math.min(ranked.length, 16);
     for (let i = 0; i < tryLimit; i++) {
       const c = ranked[i];
+      const cell = pickKeyCellInComp(c, dIdx, lockedCount, -1);
+      if (cell === -1) continue;
       keyCompOfLock[newLockId] = c;
       if (checkTreeValid(newLockId + 1, false)) {
-        assignKeyCompAndZ(newLockId, c);
+        assignKeyCell(newLockId, c, cell);
         lockedCount++;
         return true;
       }
@@ -934,12 +2164,14 @@ function placeDoorsAndKeys(
       const newLockId = lockedCount;
       doorLockId[sDoor] = newLockId;
       doorOfLock[newLockId] = sDoor;
-      const tryLimit = Math.min(ranked.length, 5);
+      const tryLimit = Math.min(ranked.length, 16);
       for (let ci = 0; ci < tryLimit; ci++) {
         const c = ranked[ci];
+        const cell = pickKeyCellInComp(c, sDoor, lockedCount, -1);
+        if (cell === -1) continue;
         keyCompOfLock[newLockId] = c;
         if (checkTreeValid(newLockId + 1, true)) {
-          assignKeyCompAndZ(newLockId, c);
+          assignKeyCell(newLockId, c, cell);
           lockedCount++;
           added = true;
           break;
@@ -999,7 +2231,7 @@ function placeDoorsAndKeys(
       const candidateLocks = lockByRegion.get(sReg);
       if (!candidateLocks || candidateLocks.length === 0) continue;
 
-      // Pick deepest free target component inside subtree(ch), preferring under-populated Z levels
+      // Pick deepest free target component inside subtree(ch), preferring distant dead ends and balanced Z levels
       let targetC = -1;
       let bestTargetScore = -Infinity;
       for (let c = 0; c < numComps; c++) {
@@ -1007,9 +2239,24 @@ function placeDoorsAndKeys(
           let zBoost = 0;
           if (K > 1) {
             const bz = pickBestZInComp(c);
-            if (bz >= 0) zBoost = -usedPerZ[bz] * 22;
+            if (bz >= 0) {
+              let minUsed = Infinity;
+              for (let z = 0; z < K; z++) {
+                if (usedPerZ[z] < minUsed) minUsed = usedPerZ[z];
+              }
+              zBoost = -(usedPerZ[bz] - minUsed) * 16;
+            }
           }
-          const ts = zBoost + compMaxDist[c] + (compHasDeadEnd[c] ? 5 : 0) + rng() * 3;
+          const maxDL = compMaxDeadEndLen[c];
+          const deadBoost =
+            minDeadTarget > 0 && maxDL >= minDeadTarget
+              ? 22 + Math.min(maxDL, 40) * 0.4
+              : compHasDeadEnd[c]
+                ? 10 + Math.min(maxDL, 20) * 0.2
+                : 0;
+          const farBoost = compMaxDist[c] >= minPreferredDist ? 24 : -36;
+          const distBoost = (compMaxDist[c] / maxDistDenom) * 24;
+          const ts = zBoost + farBoost + distBoost + deadBoost + rng() * 3;
           if (ts > bestTargetScore) {
             bestTargetScore = ts;
             targetC = c;
@@ -1020,24 +2267,31 @@ function placeDoorsAndKeys(
 
       const mLock = candidateLocks[Math.floor(rng() * candidateLocks.length)];
       const oldC = keyCompOfLock[mLock];
-      const oldZ = keyZOfLock[mLock];
+      const oldCell = placedKeyCell[mLock];
       // Guard: do not tuck m's key behind a door that sits inside m's own protected subtree
       if (isInSubtree(childCompOfDoor[doorOfLock[mLock]], ch)) continue;
 
-      // Tentatively relocate k_m into targetC inside subtree(ch)
-      releaseKeyCompAndZ(mLock);
-      assignKeyCompAndZ(mLock, targetC);
+      // Temporarily release k_m so we can pick a valid spaced cell inside targetC
+      releaseKeyCell(mLock);
+      const relocatedCell = pickKeyCellInComp(targetC, doorOfLock[mLock], lockedCount, mLock);
+      if (relocatedCell === -1) {
+        assignKeyCell(mLock, oldC, oldCell);
+        continue;
+      }
+      assignKeyCell(mLock, targetC, relocatedCell);
 
       const ranked = getRankedReachableComps(sDoor, lockedCount, true, -1);
       const newLockId = lockedCount;
       doorLockId[sDoor] = newLockId;
       doorOfLock[newLockId] = sDoor;
-      const tryLimit = Math.min(ranked.length, 5);
+      const tryLimit = Math.min(ranked.length, 16);
       for (let ci = 0; ci < tryLimit; ci++) {
         const keyC = ranked[ci];
+        const newCell = pickKeyCellInComp(keyC, sDoor, lockedCount, -1);
+        if (newCell === -1) continue;
         keyCompOfLock[newLockId] = keyC;
         if (checkTreeValid(newLockId + 1, true)) {
-          assignKeyCompAndZ(newLockId, keyC);
+          assignKeyCell(newLockId, keyC, newCell);
           lockedCount++;
           added = true;
           break;
@@ -1049,14 +2303,8 @@ function placeDoorsAndKeys(
         doorLockId[sDoor] = -1;
         doorOfLock[newLockId] = -1;
         keyCompOfLock[newLockId] = -1;
-        releaseKeyCompAndZ(mLock);
-        keyCompOfLock[mLock] = oldC;
-        keyZOfLock[mLock] = oldZ;
-        compFreeCount[oldC]--;
-        if (oldZ >= 0) {
-          compZFree[oldC * K + oldZ]--;
-          usedPerZ[oldZ]++;
-        }
+        releaseKeyCell(mLock);
+        assignKeyCell(mLock, oldC, oldCell);
       }
     }
     if (added) continue;
@@ -1074,18 +2322,13 @@ function placeDoorsAndKeys(
     if (!added) break;
   }
 
-  // 5. Materialize exact door lockIds & Z-balanced scattered unused cell indices for every key
-  const usedKeyCells = new Uint8Array(total);
-  usedKeyCells[startIdx] = 1;
-  usedKeyCells[endIdx] = 1;
-  const placedKeyX = new Int32Array(lockedCount);
-  const placedKeyY = new Int32Array(lockedCount);
-  const placedKeyZ = new Int32Array(lockedCount);
-  const placedPerZ = new Int32Array(K);
-
+  // 5. Materialize exact door lockIds & already-validated spaced key cells
   for (let lid = 0; lid < lockedCount; lid++) {
     const dIdx = doorOfLock[lid];
     const door = doors[dIdx];
+    const bestIdx = placedKeyCell[lid];
+    if (bestIdx < 0) continue;
+
     const newDoorId = `door-lock-${lid}-${dIdx}`;
     delete doorByEdge[door.edgeKey];
     door.id = newDoorId;
@@ -1093,77 +2336,6 @@ function placeDoorsAndKeys(
     door.lockId = lid;
     door.initialLocked = true;
     doorByEdge[door.edgeKey] = newDoorId;
-
-    const c = keyCompOfLock[lid];
-    const startOff = compOffset[c];
-    const len = compOffset[c + 1] - startOff;
-    const sampleLen = Math.min(len, 600);
-    let minPlacedZ = 0;
-    if (K > 1) {
-      minPlacedZ = Infinity;
-      for (let z = 0; z < K; z++) {
-        if (placedPerZ[z] < minPlacedZ) minPlacedZ = placedPerZ[z];
-      }
-    }
-    let bestIdx = -1;
-    let bestScore = -Infinity;
-
-    for (let s = 0; s < sampleLen; s++) {
-      const u = len <= sampleLen
-        ? compCells[startOff + s]
-        : compCells[startOff + Math.floor(rng() * len)];
-      if (usedKeyCells[u] === 1) continue;
-
-      const z = Math.floor(u / MN);
-      const rem = u - z * MN;
-      const y = Math.floor(rem / M);
-      const x = rem - y * M;
-
-      let minKeyDist = 0;
-      if (lid > 0) {
-        let minSq = Infinity;
-        const kStep = lid > 70 ? Math.ceil(lid / 70) : 1;
-        for (let k = 0; k < lid; k += kStep) {
-          const dx = x - placedKeyX[k];
-          const dy = y - placedKeyY[k];
-          const dz = (z - placedKeyZ[k]) * 2.0;
-          const sq = dx * dx + dy * dy + dz * dz;
-          if (sq < minSq) minSq = sq;
-        }
-        minKeyDist = Math.sqrt(minSq);
-      } else {
-        const dx = x - entrance.x;
-        const dy = y - entrance.y;
-        const dz = (z - entrance.z) * 2.0;
-        minKeyDist = Math.sqrt(dx * dx + dy * dy + dz * dz);
-      }
-
-      const mask = passages[u];
-      const deg =
-        ((mask & 1) !== 0 ? 1 : 0) +
-        ((mask & 2) !== 0 ? 1 : 0) +
-        ((mask & 4) !== 0 ? 1 : 0) +
-        ((mask & 8) !== 0 ? 1 : 0) +
-        ((mask & 16) !== 0 ? 1 : 0) +
-        ((mask & 32) !== 0 ? 1 : 0);
-      const zBalancePenalty = K > 1 ? -(placedPerZ[z] - minPlacedZ) * 45 : 0;
-      const deadBonus = deg === 1 ? 7 : deg === 2 ? 2 : 0;
-      const doorPenalty = doorIdxAtCell[u] !== -1 ? -6 : 0;
-      const distBonus = (distFromStart[u] / maxDistDenom) * 10;
-      const score = zBalancePenalty + minKeyDist * 1.1 + deadBonus + doorPenalty + distBonus + rng() * 2;
-      if (score > bestScore) {
-        bestScore = score;
-        bestIdx = u;
-      }
-    }
-
-    if (bestIdx === -1) {
-      for (let s = 0; s < len; s++) {
-        const u = compCells[startOff + s];
-        if (usedKeyCells[u] === 0) { bestIdx = u; break; }
-      }
-    }
-    if (bestIdx === -1) continue;
 
     const kc = indexToCoord(bestIdx, M, N);
     const keyId = `key-${lid}-${keys.length}`;
@@ -1175,25 +2347,27 @@ function placeDoorsAndKeys(
       z: kc.z,
     });
     keyByCell[bestIdx] = keyId;
-    usedKeyCells[bestIdx] = 1;
-    placedKeyX[lid] = kc.x;
-    placedKeyY[lid] = kc.y;
-    placedKeyZ[lid] = kc.z;
-    placedPerZ[kc.z]++;
   }
 
   if (targetLocks > 0 && keys.length < targetLocks) {
     warnings.push(
-      `Удалось запереть ${keys.length} из ${targetLocks} дверей с обязательными ключами.`,
+      minDeadTarget > 0
+        ? `Удалось разместить ${keys.length} из ${targetLocks} ключей (дистанция между ключами ≥ ${minDeadTarget}).`
+        : `Удалось запереть ${keys.length} из ${targetLocks} дверей с обязательными ключами.`,
     );
   }
 
   return { doors, doorByEdge, keys, keyByCell };
 }
 
-export function generateMaze(config: MazeConfig, seed?: number): MazeData {
-  const actualSeed = seed ?? ((Date.now() ^ Math.floor(Math.random() * 0xffffffff)) >>> 0);
-  const rng = mulberry32(actualSeed);
+export function generateMaze(config: MazeConfig, idOrSeed?: string | number): MazeData {
+  const { id: actualId, seed: actualSeed } = parseMazeId(idOrSeed);
+  const roomsRng = mulberry32(deriveStageSeed(actualSeed, 1));
+  const corridorsRng = mulberry32(deriveStageSeed(actualSeed, 2));
+  const laddersRng = mulberry32(deriveStageSeed(actualSeed, 3));
+  const deadEndsRng = mulberry32(deriveStageSeed(actualSeed, 4));
+  const doorsRng = mulberry32(deriveStageSeed(actualSeed, 5));
+  const keysRng = mulberry32(deriveStageSeed(actualSeed, 6));
   const { M, N, K } = config;
   const total = M * N * K;
 
@@ -1202,78 +2376,43 @@ export function generateMaze(config: MazeConfig, seed?: number): MazeData {
   const warnings: string[] = [];
 
   // 1. Place non-overlapping rectangular rooms (with multi-level internal ceilings removed)
-  const { rooms, targetRoomCount } = placeRooms(config, passages, roomMap, rng);
+  const { rooms, targetRoomCount } = placeRooms(config, passages, roomMap, roomsRng);
 
   if (targetRoomCount > 0 && rooms.length < targetRoomCount) {
     warnings.push(`Удалось разместить ${rooms.length} из ${targetRoomCount} залов без перекрытий.`);
   }
 
-  // 2. Build Union-Find pre-seeded with room internal connections
-  const uf = new UnionFind(total);
-  for (let z = 0; z < K; z++) {
-    for (let y = 0; y < N; y++) {
-      for (let x = 0; x < M; x++) {
-        const i1 = cellIndex(x, y, z, M, N);
-        const mask = passages[i1];
-        if ((mask & DIR_PX) !== 0 && x + 1 < M) uf.union(i1, cellIndex(x + 1, y, z, M, N));
-        if ((mask & DIR_PY) !== 0 && y + 1 < N) uf.union(i1, cellIndex(x, y + 1, z, M, N));
-        if ((mask & DIR_PZ) !== 0 && z + 1 < K) uf.union(i1, cellIndex(x, y, z + 1, M, N));
-      }
-    }
-  }
-
-  // 3. Collect all candidate edges for randomized Kruskal spanning tree
-  // Slightly weight horizontal edges over vertical ones so floors feel navigable & intentional
-  interface EdgeItem {
-    x1: number; y1: number; z1: number;
-    x2: number; y2: number; z2: number;
-    i1: number; i2: number;
-    weight: number;
-  }
-
-  const edges: EdgeItem[] = [];
-  for (let z = 0; z < K; z++) {
-    for (let y = 0; y < N; y++) {
-      for (let x = 0; x < M; x++) {
-        const i1 = cellIndex(x, y, z, M, N);
-        if (x + 1 < M) {
-          edges.push({ x1: x, y1: y, z1: z, x2: x + 1, y2: y, z2: z, i1, i2: cellIndex(x + 1, y, z, M, N), weight: rng() * 0.72 });
-        }
-        if (y + 1 < N) {
-          edges.push({ x1: x, y1: y, z1: z, x2: x, y2: y + 1, z2: z, i1, i2: cellIndex(x, y + 1, z, M, N), weight: rng() * 0.72 });
-        }
-        if (z + 1 < K) {
-          // Slight preference for vertical transitions to sit outside crowded rooms
-          const inRoomPenalty = roomMap[i1] !== -1 ? 0.35 : 0;
-          edges.push({ x1: x, y1: y, z1: z, x2: x, y2: y, z2: z + 1, i1, i2: cellIndex(x, y, z + 1, M, N), weight: 0.45 + inRoomPenalty + rng() * 0.9 });
-        }
-      }
-    }
-  }
-
-  edges.sort((a, b) => a.weight - b.weight);
-
-  const extraLoopCandidates: EdgeItem[] = [];
-  for (const e of edges) {
-    if (uf.union(e.i1, e.i2)) {
-      carvePassage(passages, e.x1, e.y1, e.z1, e.x2, e.y2, e.z2, M, N);
-    } else if (e.z1 === e.z2 && !(roomMap[e.i1] !== -1 && roomMap[e.i1] === roomMap[e.i2])) {
-      extraLoopCandidates.push(e);
-    }
-  }
-
-  // Add a small controlled number of horizontal loops (~4%) with O(1) swap-pop!
-  const loopCount = Math.min(Math.floor(extraLoopCandidates.length * 0.05), Math.max(0, Math.floor(total * 0.025)));
-  for (let i = 0; i < loopCount && extraLoopCandidates.length > 0; i++) {
-    const idx = Math.floor(rng() * extraLoopCandidates.length);
-    const e = extraLoopCandidates[idx];
-    const last = extraLoopCandidates.pop()!;
-    if (idx < extraLoopCandidates.length) extraLoopCandidates[idx] = last;
-    carvePassage(passages, e.x1, e.y1, e.z1, e.x2, e.y2, e.z2, M, N);
-  }
+  // 2. Build each floor horizontally (O(V), absorbs multi-level rooms without extra ladders)
+  carveGrowingTreeWithRooms(config, passages, roomMap, rooms, corridorsRng);
 
   const entrance: CellCoord = { x: 0, y: 0, z: 0 };
   const exit: CellCoord = { x: M - 1, y: N - 1, z: K - 1 };
+  const startIdx = cellIndex(entrance.x, entrance.y, entrance.z, M, N);
+  const endIdx = cellIndex(exit.x, exit.y, exit.z, M, N);
+
+  // 2b. Connect floors with configurable well-spaced vertical ladders
+  const protectedExitWing = connectLayersWithLadders(config, passages, roomMap, startIdx, endIdx, laddersRng);
+
+  // 3. Eliminate short dead ends (< minDeadEndLength) via tree-preserving fusion/flips,
+  //    then safe same-branch loop merge fallback (never bypassing entrance -> exit spine).
+  if (config.minDeadEndLength > 0) {
+    eliminateShortDeadEnds(
+      config,
+      passages,
+      roomMap,
+      startIdx,
+      endIdx,
+      config.minDeadEndLength,
+      deadEndsRng,
+      protectedExitWing,
+    );
+    const postDead = analyzeDeadEnds(config, passages, roomMap, startIdx, endIdx);
+    if (postDead.shortDeadEndCount > 0) {
+      warnings.push(
+        `Геометрия оставила ${postDead.shortDeadEndCount} кор. тупиков (мин. ${postDead.minDeadEndLengthFound} вместо ${config.minDeadEndLength}).`,
+      );
+    }
+  }
 
   // 4. Place non-bypassable bridge doors + percentage-based locked doors with scattered collectible keys
   const { doors, doorByEdge, keys, keyByCell } = placeDoorsAndKeys(
@@ -1282,7 +2421,8 @@ export function generateMaze(config: MazeConfig, seed?: number): MazeData {
     roomMap,
     entrance,
     exit,
-    rng,
+    doorsRng,
+    keysRng,
     warnings,
   );
 
@@ -1333,6 +2473,7 @@ export function generateMaze(config: MazeConfig, seed?: number): MazeData {
 
   return {
     config,
+    id: actualId,
     seed: actualSeed,
     passages,
     roomMap,

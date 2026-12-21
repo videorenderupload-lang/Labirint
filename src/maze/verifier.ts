@@ -91,6 +91,103 @@ export function findBridgeEdges(config: MazeConfig, passages: Uint8Array): Set<s
   return bridges;
 }
 
+export interface DeadEndAnalysis {
+  /** Per-cell branch length for non-room deg===1 tips (excluding entrance & exit); 0 for all other cells */
+  deadEndLen: Int32Array;
+  deadEndCount: number;
+  minDeadEndLengthFound: number;
+  shortDeadEndCount: number;
+  junctionCount: number;
+}
+
+function popcount6(mask: number): number {
+  return (
+    ((mask & 1) !== 0 ? 1 : 0) +
+    ((mask & 2) !== 0 ? 1 : 0) +
+    ((mask & 4) !== 0 ? 1 : 0) +
+    ((mask & 8) !== 0 ? 1 : 0) +
+    ((mask & 16) !== 0 ? 1 : 0) +
+    ((mask & 32) !== 0 ? 1 : 0)
+  );
+}
+
+/**
+ * Measures every dead-end branch length in 3D from tip (deg === 1, outside rooms, not entrance/exit)
+ * to the nearest junction (deg >= 3), room boundary, or entrance/exit. Runs in O(V).
+ */
+export function analyzeDeadEnds(
+  config: MazeConfig,
+  passages: Uint8Array,
+  roomMap: Int16Array,
+  startIdx: number,
+  endIdx: number,
+): DeadEndAnalysis {
+  const { M, N, K } = config;
+  const MN = M * N;
+  const total = MN * K;
+  const deadEndLen = new Int32Array(total);
+  const minRequired = config.minDeadEndLength ?? 0;
+
+  let deadEndCount = 0;
+  let minFound = Infinity;
+  let shortDeadEndCount = 0;
+  let junctionCount = 0;
+
+  const findNeighbor = (u: number, exclude: number): number => {
+    const mask = passages[u];
+    const z = Math.floor(u / MN);
+    const rem = u - z * MN;
+    const y = Math.floor(rem / M);
+    const x = rem - y * M;
+    if ((mask & 1) !== 0 && x + 1 < M && u + 1 !== exclude) return u + 1;
+    if ((mask & 2) !== 0 && x > 0 && u - 1 !== exclude) return u - 1;
+    if ((mask & 4) !== 0 && y + 1 < N && u + M !== exclude) return u + M;
+    if ((mask & 8) !== 0 && y > 0 && u - M !== exclude) return u - M;
+    if ((mask & 16) !== 0 && z + 1 < K && u + MN !== exclude) return u + MN;
+    if ((mask & 32) !== 0 && z > 0 && u - MN !== exclude) return u - MN;
+    return -1;
+  };
+
+  for (let u = 0; u < total; u++) {
+    if (roomMap[u] !== -1) continue;
+    const deg = popcount6(passages[u]);
+    if (deg >= 3) {
+      junctionCount++;
+      continue;
+    }
+    if (deg !== 1 || u === startIdx || u === endIdx) continue;
+
+    let prev = u;
+    let cur = findNeighbor(u, -1);
+    if (cur === -1) continue;
+    let len = 1;
+
+    while (len < total) {
+      if (cur === startIdx || cur === endIdx || roomMap[cur] !== -1) break;
+      const cDeg = popcount6(passages[cur]);
+      if (cDeg >= 3 || cDeg <= 1) break;
+      const next = findNeighbor(cur, prev);
+      if (next === -1) break;
+      prev = cur;
+      cur = next;
+      len++;
+    }
+
+    deadEndLen[u] = len;
+    deadEndCount++;
+    if (len < minFound) minFound = len;
+    if (minRequired > 0 && len < minRequired) shortDeadEndCount++;
+  }
+
+  return {
+    deadEndLen,
+    deadEndCount,
+    minDeadEndLengthFound: deadEndCount === 0 ? 0 : minFound,
+    shortDeadEndCount,
+    junctionCount,
+  };
+}
+
 /**
  * Independent graph-traversal verifier.
  * Never trusts the generator — checks symmetry, outer boundaries, room invariants,
@@ -601,6 +698,75 @@ export function verifyMaze(input: VerifyInput): VerifyOutput {
     }
   }
 
+  const deadEndStats = analyzeDeadEnds(config, passages, roomMap, startIdx, endIdx);
+
+  // Independently verify no two keys sit closer than config.minDeadEndLength along the maze graph
+  if (config.minDeadEndLength > 0 && keys.length >= 2) {
+    const keyCellSet = new Uint8Array(totalCells);
+    for (let i = 0; i < keys.length; i++) {
+      keyCellSet[cellIndex(keys[i].x, keys[i].y, keys[i].z, M, N)] = 1;
+    }
+    const maxForbiddenDist = config.minDeadEndLength - 1;
+    const spVis = new Int32Array(totalCells);
+    const spDist = new Int32Array(totalCells);
+    const spQ = new Int32Array(totalCells);
+    let spStamp = 0;
+    let spacingViolations = 0;
+
+    for (let i = 0; i < keys.length && spacingViolations === 0; i++) {
+      const origin = cellIndex(keys[i].x, keys[i].y, keys[i].z, M, N);
+      spStamp++;
+      spVis[origin] = spStamp;
+      spDist[origin] = 0;
+      let qh = 0;
+      let qt = 0;
+      spQ[qt++] = origin;
+      while (qh < qt) {
+        const u = spQ[qh++];
+        const nd = spDist[u] + 1;
+        if (nd > maxForbiddenDist) continue;
+        const z = Math.floor(u / MN);
+        const rem = u - z * MN;
+        const y = Math.floor(rem / M);
+        const x = rem - y * M;
+        const mk = passages[u];
+        const push = (v: number) => {
+          if (spVis[v] === spStamp) return;
+          spVis[v] = spStamp;
+          spDist[v] = nd;
+          if (keyCellSet[v] !== 0) {
+            spacingViolations++;
+            if (errors.length < 5) {
+              errors.push(
+                `Ключи расположены слишком близко: дистанция ${nd} < ${config.minDeadEndLength}.`,
+              );
+            }
+          }
+          spQ[qt++] = v;
+        };
+        if ((mk & 1) !== 0 && x + 1 < M) push(u + 1);
+        if ((mk & 2) !== 0 && x > 0) push(u - 1);
+        if ((mk & 4) !== 0 && y + 1 < N) push(u + M);
+        if ((mk & 8) !== 0 && y > 0) push(u - M);
+        if ((mk & 16) !== 0 && z + 1 < K) push(u + MN);
+        if ((mk & 32) !== 0 && z > 0) push(u - MN);
+      }
+    }
+  }
+
+  let ladderCount = 0;
+  for (let z = 0; z < K - 1; z++) {
+    for (let y = 0; y < N; y++) {
+      for (let x = 0; x < M; x++) {
+        const u = z * MN + y * M + x;
+        const v = u + MN;
+        if ((passages[u] & 16) !== 0 && !(roomMap[u] !== -1 && roomMap[u] === roomMap[v])) {
+          ladderCount++;
+        }
+      }
+    }
+  }
+
   const valid =
     symmetric &&
     boundariesClosed &&
@@ -628,6 +794,11 @@ export function verifyMaze(input: VerifyInput): VerifyOutput {
       totalCells,
       shortestPathLength,
       basePathLength,
+      deadEndCount: deadEndStats.deadEndCount,
+      minDeadEndLengthFound: deadEndStats.minDeadEndLengthFound,
+      shortDeadEndCount: deadEndStats.shortDeadEndCount,
+      junctionCount: deadEndStats.junctionCount,
+      ladderCount,
     },
     solutionPath,
   };
